@@ -46,8 +46,10 @@
 #include <Parsers/ASTAsterisk.h>
 #include <Parsers/ASTCodecDeclaration.h>
 #include <Parsers/ASTColumnDeclaration.h>
+#include <Parsers/ASTConstraintDeclaration.h>
 #include <Parsers/ASTColumnsMatcher.h>
 #include <Parsers/ASTCreateQuery.h>
+#include <Parsers/ASTCreateTypeQuery.h>
 #include <Parsers/ASTDataType.h>
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTFunctionWithKeyValueArguments.h>
@@ -89,6 +91,7 @@
 #include <Interpreters/InterpreterFactory.h>
 #include <Interpreters/InterpreterCreateQuery.h>
 #include <Interpreters/UserDefinedTypeCatalog.h>
+#include <Interpreters/validateUserDefinedTypeCheck.h>
 #include <Interpreters/replaceLegacyToTime.h>
 #include <Interpreters/InterpreterSelectQueryAnalyzer.h>
 #include <Interpreters/InterpreterInsertQuery.h>
@@ -275,13 +278,14 @@ size_t getNumberOfTablesToCreate(const ASTCreateQuery & create, LoadingStrictnes
     return result;
 }
 
-void expandUserDefinedColumnTypes(ASTCreateQuery & create, const ContextPtr & context)
+bool expandUserDefinedColumnTypes(ASTCreateQuery & create, const ContextPtr & context)
 {
     if (!create.columns_list || !create.columns_list->columns || create.isView() || create.is_dictionary)
-        return;
+        return false;
 
     /// Repeated uses of a name in this schema must agree even during a concurrent `CREATE OR REPLACE TYPE`.
-    std::unordered_map<String, std::optional<String>> resolved_types;
+    std::unordered_map<String, ASTPtr> resolved_types;
+    NameSet constraint_names;
     const auto & factory = DataTypeFactory::instance();
     for (const auto & ast : create.columns_list->columns->children)
     {
@@ -293,20 +297,47 @@ void expandUserDefinedColumnTypes(ASTCreateQuery & create, const ContextPtr & co
 
         auto [it, inserted] = resolved_types.try_emplace(type->name);
         if (inserted)
-            it->second = context->getUserDefinedTypeCatalog().tryGetBaseType(type->name);
+            it->second = context->getUserDefinedTypeCatalog().tryGetDefinition(type->name);
         if (!it->second)
             continue;
 
         if (column.null_modifier.value_or(false))
             throw Exception(ErrorCodes::ILLEGAL_SYNTAX_FOR_DATA_TYPE, "Cannot use NULL with user-defined type {}", type->name);
 
-        const auto & base_name = *it->second;
-        column.setType(makeASTDataType(base_name));
+        const auto & definition = it->second->as<const ASTCreateTypeQuery &>();
+        column.setType(makeASTDataType(definition.base_type));
         column.null_modifier = false;
         /// The parser embeds the original type name in the implicit `EPHEMERAL` default.
         if (column.ephemeral_default)
-            column.setDefaultExpression(makeASTFunction("defaultValueOfTypeName", make_intrusive<ASTLiteral>(base_name)));
+            column.setDefaultExpression(makeASTFunction("defaultValueOfTypeName", make_intrusive<ASTLiteral>(definition.base_type)));
+
+        if (definition.checks().empty())
+            continue;
+
+        if (column.default_specifier == ColumnDefaultSpecifier::Alias || column.default_specifier == ColumnDefaultSpecifier::Ephemeral)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "A user-defined type with CHECK requires a physical column: {}", backQuote(column.name));
+
+        auto & columns = *create.columns_list;
+        if (!columns.constraints)
+            columns.set(columns.constraints, make_intrusive<ASTExpressionList>());
+        else if (constraint_names.empty())
+            for (const auto & constraint : columns.constraints->children)
+                constraint_names.insert(constraint->as<const ASTConstraintDeclaration &>().name);
+
+        size_t ordinal = 0;
+        for (const auto & check : definition.checks())
+        {
+            auto constraint = make_intrusive<ASTConstraintDeclaration>();
+            do
+            {
+                constraint->name = fmt::format("udt_{}_check_{}", column.name, ++ordinal);
+            } while (!constraint_names.insert(constraint->name).second);
+            constraint->type = ASTConstraintDeclaration::Type::CHECK;
+            constraint->set(constraint->expr, bindUserDefinedTypeCheck(*check, column.name));
+            columns.constraints->children.push_back(std::move(constraint));
+        }
     }
+    return !constraint_names.empty();
 }
 
 }
@@ -1453,8 +1484,17 @@ InterpreterCreateQuery::TableProperties InterpreterCreateQuery::getTableProperti
 
     if (create.columns_list)
     {
-        if (is_fresh_definition && !create.attach && !is_restore_from_backup && !internal && !getContext()->isDDLOrOnClusterInternal())
-            expandUserDefinedColumnTypes(create, getContext());
+        if (is_fresh_definition && !create.attach && !is_restore_from_backup && !internal && !getContext()->isDDLOrOnClusterInternal()
+            && expandUserDefinedColumnTypes(create, getContext()))
+        {
+            /// Some engines discard constraints or forward inserts around the local constraint transform.
+            if (create.as_table_function || !create.storage || !create.storage->engine)
+                throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Cannot apply a user-defined type with CHECK to a table function");
+            const auto & engine = create.storage->engine->name;
+            if (!engine.ends_with("MergeTree") && engine != "Memory" && engine != "Log"
+                && engine != "TinyLog" && engine != "StripeLog" && engine != "Null")
+                throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Engine {} does not support user-defined types with CHECK", engine);
+        }
 
         if (create.as_table_function && (create.columns_list->indices || create.columns_list->constraints))
             throw Exception(ErrorCodes::INCORRECT_QUERY, "Indexes and constraints are not supported for table functions");
