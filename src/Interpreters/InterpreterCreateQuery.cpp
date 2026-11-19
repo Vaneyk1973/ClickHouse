@@ -221,6 +221,7 @@ namespace ErrorCodes
     extern const int INCORRECT_QUERY;
     extern const int UNKNOWN_DATABASE_ENGINE;
     extern const int DUPLICATE_COLUMN;
+    extern const int AMBIGUOUS_COLUMN_NAME;
     extern const int DATABASE_ALREADY_EXISTS;
     extern const int BAD_ARGUMENTS;
     extern const int BAD_DATABASE_FOR_TEMPORARY_TABLE;
@@ -275,14 +276,15 @@ size_t getNumberOfTablesToCreate(const ASTCreateQuery & create, LoadingStrictnes
     return result;
 }
 
-bool expandUserDefinedColumnTypes(ASTCreateQuery & create, const ContextPtr & context)
+Names expandUserDefinedColumnTypes(ASTCreateQuery & create, const ContextPtr & context)
 {
     if (!create.columns_list || !create.columns_list->columns || create.isView() || create.is_dictionary)
-        return false;
+        return {};
 
     /// Repeated uses of a name in this schema must agree even during a concurrent `CREATE OR REPLACE TYPE`.
     std::unordered_map<String, ASTPtr> resolved_types;
     NameSet constraint_names;
+    Names result_names;
     const auto & factory = DataTypeFactory::instance();
     for (const auto & ast : create.columns_list->columns->children)
     {
@@ -331,10 +333,11 @@ bool expandUserDefinedColumnTypes(ASTCreateQuery & create, const ContextPtr & co
             } while (!constraint_names.insert(constraint->name).second);
             constraint->type = ASTConstraintDeclaration::Type::CHECK;
             constraint->set(constraint->expr, bindUserDefinedTypeCheck(*check, column.name));
+            result_names.push_back(constraint->expr->getColumnName());
             columns.constraints->children.push_back(std::move(constraint));
         }
     }
-    return !constraint_names.empty();
+    return result_names;
 }
 
 }
@@ -1469,8 +1472,11 @@ InterpreterCreateQuery::TableProperties InterpreterCreateQuery::getTableProperti
 
     if (create.columns_list)
     {
-        if (is_fresh_definition && !create.attach && !is_restore_from_backup && !internal && !getContext()->isDDLOrOnClusterInternal()
-            && expandUserDefinedColumnTypes(create, getContext()))
+        Names type_check_results;
+        if (is_fresh_definition && !create.attach && !is_restore_from_backup && !internal && !getContext()->isDDLOrOnClusterInternal())
+            type_check_results = expandUserDefinedColumnTypes(create, getContext());
+
+        if (!type_check_results.empty())
         {
             /// Some engines discard constraints or forward inserts around the local constraint transform.
             if (create.as_table_function || !create.storage || !create.storage->engine)
@@ -1496,6 +1502,12 @@ InterpreterCreateQuery::TableProperties InterpreterCreateQuery::getTableProperti
                 = !(create.is_ordinary_view || create.is_materialized_view_with_external_target());
             properties.columns = getColumnsDescription(
                 *create.columns_list, getContext(), mode, is_restore_from_backup, check_defaults_over_virtual_columns);
+
+            /// A native `CHECK` adds its result to the insert block under the expression's column name.
+            for (const auto & name : type_check_results)
+                if (properties.columns.hasPhysical(name))
+                    throw Exception(ErrorCodes::AMBIGUOUS_COLUMN_NAME,
+                        "Physical column {} has the same name as a user-defined type CHECK result", backQuote(name));
         }
         else if (create.columns_list->codec_declarations)
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Codec declarations require a list of columns");
