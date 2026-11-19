@@ -48,6 +48,7 @@
 #include <Parsers/ASTColumnDeclaration.h>
 #include <Parsers/ASTColumnsMatcher.h>
 #include <Parsers/ASTCreateQuery.h>
+#include <Parsers/ASTDataType.h>
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTFunctionWithKeyValueArguments.h>
 #include <Parsers/ASTIdentifier.h>
@@ -87,6 +88,7 @@
 #include <Interpreters/DDLTask.h>
 #include <Interpreters/InterpreterFactory.h>
 #include <Interpreters/InterpreterCreateQuery.h>
+#include <Interpreters/UserDefinedTypeCatalog.h>
 #include <Interpreters/replaceLegacyToTime.h>
 #include <Interpreters/InterpreterSelectQueryAnalyzer.h>
 #include <Interpreters/InterpreterInsertQuery.h>
@@ -271,6 +273,40 @@ size_t getNumberOfTablesToCreate(const ASTCreateQuery & create, LoadingStrictnes
     }
 
     return result;
+}
+
+void expandUserDefinedColumnTypes(ASTCreateQuery & create, const ContextPtr & context)
+{
+    if (!create.columns_list || !create.columns_list->columns || create.isView() || create.is_dictionary)
+        return;
+
+    /// Repeated uses of a name in this schema must agree even during a concurrent `CREATE OR REPLACE TYPE`.
+    std::unordered_map<String, std::optional<String>> resolved_types;
+    const auto & factory = DataTypeFactory::instance();
+    for (const auto & ast : create.columns_list->columns->children)
+    {
+        auto & column = ast->as<ASTColumnDeclaration &>();
+        auto type_ast = column.getType();
+        const auto * type = type_ast ? type_ast->as<ASTDataType>() : nullptr;
+        if (!type || type->getArguments() || factory.hasNameOrAlias(type->name) || factory.isCaseInsensitive(type->name))
+            continue;
+
+        auto [it, inserted] = resolved_types.try_emplace(type->name);
+        if (inserted)
+            it->second = context->getUserDefinedTypeCatalog().tryGetBaseType(type->name);
+        if (!it->second)
+            continue;
+
+        if (column.null_modifier.value_or(false))
+            throw Exception(ErrorCodes::ILLEGAL_SYNTAX_FOR_DATA_TYPE, "Cannot use NULL with user-defined type {}", type->name);
+
+        const auto & base_name = *it->second;
+        column.setType(makeASTDataType(base_name));
+        column.null_modifier = false;
+        /// The parser embeds the original type name in the implicit `EPHEMERAL` default.
+        if (column.ephemeral_default)
+            column.setDefaultExpression(makeASTFunction("defaultValueOfTypeName", make_intrusive<ASTLiteral>(base_name)));
+    }
 }
 
 }
@@ -1417,6 +1453,9 @@ InterpreterCreateQuery::TableProperties InterpreterCreateQuery::getTableProperti
 
     if (create.columns_list)
     {
+        if (is_fresh_definition && !create.attach && !is_restore_from_backup && !internal && !getContext()->isDDLOrOnClusterInternal())
+            expandUserDefinedColumnTypes(create, getContext());
+
         if (create.as_table_function && (create.columns_list->indices || create.columns_list->constraints))
             throw Exception(ErrorCodes::INCORRECT_QUERY, "Indexes and constraints are not supported for table functions");
 
