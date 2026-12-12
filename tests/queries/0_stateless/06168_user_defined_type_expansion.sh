@@ -14,7 +14,7 @@ ${CLICKHOUSE_LOCAL} --multiquery <<SQL
     CREATE TABLE wide (${columns}) ENGINE = Memory; -- { serverError TOO_BIG_AST }
     EXISTS TABLE wide;
 
-    SET max_expanded_ast_elements = 0;
+    SET max_expanded_ast_elements = 256;
     CREATE TABLE wide (${columns}) ENGINE = Memory;
     INSERT INTO wide VALUES (1, 2, 3, 4, 5, 6, 7, 100); -- { serverError VIOLATED_CONSTRAINT }
     INSERT INTO wide VALUES (1, 2, 3, 4, 5, 6, 7, 99);
