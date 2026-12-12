@@ -256,6 +256,9 @@ AccessRights ContextAccess::addImplicitAccessRights(
         if (max_flags.contains(AccessType::SHOW_USERS))
             res.grant(AccessType::SELECT, DatabaseCatalog::SYSTEM_DATABASE, "users");
 
+        if (max_flags.contains(AccessType::SHOW_TYPES))
+            res.grant(AccessType::SELECT, DatabaseCatalog::SYSTEM_DATABASE, "user_defined_types");
+
         if (max_flags.contains(AccessType::SHOW_ROLES))
             res.grant(AccessType::SELECT, DatabaseCatalog::SYSTEM_DATABASE, "roles");
 

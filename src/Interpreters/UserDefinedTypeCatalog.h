@@ -23,6 +23,7 @@ public:
 
     /// Returns a freshly parsed `ASTCreateTypeQuery` or null if the name is absent.
     [[nodiscard]] ASTPtr tryGetDefinition(const String & name) const;
+    [[nodiscard]] ASTs getAllDefinitions() const;
 
 private:
     const std::filesystem::path directory;
