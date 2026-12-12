@@ -2191,6 +2191,8 @@ To transfer a checked column with a literal name such as `` :`city` ``, use a de
 
 Use the name as the entire type of a non-nullable column. In expressions, nested types, and `ALTER TABLE`, use the base type. Creating and dropping definitions require the `CREATE TYPE` and `DROP TYPE` privileges respectively. Replacing a definition requires both privileges.
 
+Grant `SHOW TYPES ON *.*` to let a user inspect the current definitions in `system.user_defined_types`. For example, `SELECT create_query FROM system.user_defined_types WHERE name = 'CustomerId'` returns the current declaration. To see the type and constraints of an existing column after the definition has been replaced or dropped, use `SHOW CREATE TABLE`.
+
 ### Create a table with an existing tables schema {#with-a-schema-similar-to-other-table}
 
 ```sql

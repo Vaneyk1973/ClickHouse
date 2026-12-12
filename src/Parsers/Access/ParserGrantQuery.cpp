@@ -505,6 +505,7 @@ The hierarchy of privileges in ClickHouse is shown below:
     - `SHOW DICTIONARIES`
     - `SHOW TABLES`
   - `SHOW FILESYSTEM CACHES`
+  - `SHOW TYPES`
   - [`SOURCES`](#sources)
     - `AZURE`
     - `BIGQUERY`

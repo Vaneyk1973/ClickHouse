@@ -175,6 +175,7 @@ enum class AccessType : uint16_t
                                                   implicitly enabled by any grant on the dictionary */\
     M(SHOW, "", GROUP, ALL) /* allows to execute SHOW, USE, EXISTS, DESCRIBE */\
     M(SHOW_FILESYSTEM_CACHES, "", GLOBAL, ALL) /* allows to execute SHOW FILESYSTEM CACHES, DESCRIBE FILESYSTEM CACHE and SELECT from system.filesystem_cache_settings */\
+    M(SHOW_TYPES, "", GLOBAL, ALL) /* allows to inspect definitions in system.user_defined_types */\
     \
     M(SELECT, "", COLUMN, ALL) \
     M(INSERT, "", COLUMN, ALL) \
