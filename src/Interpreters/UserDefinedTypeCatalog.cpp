@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <optional>
 #include <string_view>
-#include <unordered_set>
 
 #include <Common/Exception.h>
 #include <Common/SipHash.h>
@@ -243,20 +242,33 @@ void UserDefinedTypeCatalog::drop(const String & name, bool if_exists, bool fsyn
 ASTPtr UserDefinedTypeCatalog::tryGetDefinition(const String & name) const
 {
     std::lock_guard lock(mutex);
+    return tryGetDefinitionUnlocked(name);
+}
+
+ASTPtr UserDefinedTypeCatalog::tryGetDefinitionUnlocked(const String & name) const
+{
     auto file = findDefinition(directory, name);
     if (file.query)
         validateBaseType(file.query->as<const ASTCreateTypeQuery &>());
     return std::move(file.query);
 }
 
-ASTs UserDefinedTypeCatalog::getAllDefinitions() const
+ASTs UserDefinedTypeCatalog::getDefinitions(const NameSet * names) const
 {
     std::lock_guard lock(mutex);
     ASTs definitions;
+    if (names)
+    {
+        for (const auto & name : *names)
+            if (auto ast = tryGetDefinitionUnlocked(name))
+                definitions.push_back(std::move(ast));
+        return definitions;
+    }
+
     if (!fs::exists(directory))
         return definitions;
 
-    std::unordered_set<String> listed_legacy_names;
+    NameSet listed_legacy_names;
     for (const auto & entry : fs::directory_iterator(directory))
     {
         const auto & path = entry.path();
