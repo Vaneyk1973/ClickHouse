@@ -8,6 +8,7 @@
 #include <Interpreters/formatWithPossiblyHidingSecrets.h>
 #include <Parsers/ASTCreateTypeQuery.h>
 #include <Storages/System/SystemTableSourceRegistry.h>
+#include <Storages/System/extractTablesFilter.h>
 
 namespace DB
 {
@@ -21,15 +22,26 @@ ColumnsDescription StorageSystemUserDefinedTypes::getColumnsDescription()
     };
 }
 
-void StorageSystemUserDefinedTypes::fillData(MutableColumns & res_columns, ContextPtr context, const ActionsDAG::Node *, std::vector<UInt8>) const
+Block StorageSystemUserDefinedTypes::getFilterSampleBlock() const
+{
+    return {{{}, make_intrusive<DataTypeString>(), "name"}};
+}
+
+void StorageSystemUserDefinedTypes::fillData(
+    MutableColumns & res_columns, ContextPtr context, const ActionsDAG::Node * predicate, std::vector<UInt8> columns_mask) const
 {
     context->checkAccess(AccessType::SHOW_TYPES);
-    for (const auto & ast : context->getUserDefinedTypeCatalog().getAllDefinitions())
+    const auto filter = extractTablesFilter(predicate, "name", context);
+    for (const auto & ast : context->getUserDefinedTypeCatalog().getDefinitions(filter.names.get()))
     {
         const auto & type = ast->as<const ASTCreateTypeQuery &>();
-        res_columns[0]->insert(type.name);
-        res_columns[1]->insert(type.base_type);
-        res_columns[2]->insert(format({context, type}));
+        size_t index = 0;
+        if (columns_mask[0])
+            res_columns[index++]->insert(type.name);
+        if (columns_mask[1])
+            res_columns[index++]->insert(type.base_type);
+        if (columns_mask[2])
+            res_columns[index]->insert(format({context, type}));
     }
 }
 
