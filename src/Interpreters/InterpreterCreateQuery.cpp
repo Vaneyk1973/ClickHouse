@@ -80,6 +80,7 @@
 
 #include <Interpreters/Context.h>
 #include <Interpreters/DatabaseCatalog.h>
+#include <Interpreters/ExpandedASTBudget.h>
 #include <Interpreters/ExternalDictionariesLoader.h>
 #include <Interpreters/evaluateConstantExpression.h>
 #include <Interpreters/ProcessList.h>
@@ -281,8 +282,10 @@ size_t getNumberOfTablesToCreate(const ASTCreateQuery & create, LoadingStrictnes
 
 Names expandUserDefinedColumnTypes(ASTCreateQuery & create, const ContextPtr & context)
 {
-    if (!create.columns_list || !create.columns_list->columns || create.isView() || create.is_dictionary)
+    if (!create.columns_list->columns || create.isView() || create.is_dictionary)
         return {};
+
+    ExpandedASTBudget budget(context->getSettingsRef()[Setting::max_expanded_ast_elements], create, "user-defined type checks");
 
     /// Repeated uses of a name in this schema must agree even during a concurrent `CREATE OR REPLACE TYPE`.
     std::unordered_map<String, ASTPtr> resolved_types;
@@ -321,7 +324,10 @@ Names expandUserDefinedColumnTypes(ASTCreateQuery & create, const ContextPtr & c
 
         auto & columns = *create.columns_list;
         if (!columns.constraints)
+        {
+            budget.addNode();
             columns.set(columns.constraints, make_intrusive<ASTExpressionList>());
+        }
         else if (constraint_names.empty())
             for (const auto & constraint : columns.constraints->children)
                 constraint_names.insert(constraint->as<const ASTConstraintDeclaration &>().name);
@@ -329,6 +335,9 @@ Names expandUserDefinedColumnTypes(ASTCreateQuery & create, const ContextPtr & c
         size_t ordinal = 0;
         for (const auto & check : definition.checks())
         {
+            /// One catalog entry can supply the same expression to many columns.
+            budget.addNode();
+            budget.add(*check);
             auto constraint = make_intrusive<ASTConstraintDeclaration>();
             do
             {
