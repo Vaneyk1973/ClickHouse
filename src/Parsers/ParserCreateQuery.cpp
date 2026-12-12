@@ -2170,11 +2170,14 @@ Comments can be added for columns and for the table.
 
 #### Use a named column type {#named-column-type}
 
-`CREATE TYPE` gives a name to an `Int64`, `UInt64`, or `String` column declaration. The name is available across databases on the server.
+`CREATE TYPE` gives a name to an `Int64`, `UInt64`, or `String` column declaration. The name is case-sensitive and available across databases on the server. For `CREATE TABLE ... ON CLUSTER`, the initiator expands the definition before sending the schema to the other hosts.
 
 ```sql
 CREATE TYPE CustomerId AS UInt64 CHECK VALUE > 0;
 CREATE TABLE orders (customer CustomerId) ENGINE = MergeTree ORDER BY customer;
+SELECT create_query FROM system.user_defined_types WHERE name = 'CustomerId';
+CREATE OR REPLACE TYPE CustomerId AS UInt64 CHECK VALUE > 10;
+INSERT INTO orders VALUES (1); -- the existing table still checks customer > 0
 DROP TYPE CustomerId;
 SHOW CREATE TABLE orders; -- customer is UInt64 with a CHECK on customer > 0
 ```
@@ -2182,6 +2185,8 @@ SHOW CREATE TABLE orders; -- customer is UInt64 with a CHECK on customer > 0
 `CREATE TABLE` copies the base type and each optional `CHECK` into the table definition. In the type declaration, `VALUE` denotes the value of the column after conversion to the base type. You can supply several `CHECK` clauses. Each one becomes a named table constraint that is enforced on insert, including on default values. `SHOW CREATE TABLE` returns SQL that can recreate the checks independently of the type definition. `CREATE OR REPLACE TYPE` changes the definition used by subsequent table declarations.
 
 Check expressions support literals, arithmetic, comparisons, Boolean and conditional expressions, and selected deterministic built-in scalar functions such as `abs`, `length`, `notEmpty`, `startsWith` and `match`. Other columns, subqueries, user-defined functions and functions that read external data or depend on the time or random input are rejected when the type is declared.
+
+Expressions, grouping, joins and data formats use the base type. For example, subtracting two positive `Int64` columns can produce a negative result. The destination column checks that result on insertion. Functions in a constraint follow the same session settings as in an ordinary `CHECK`, including `least_greatest_legacy_null_behavior` for `least` and `greatest`.
 
 Checked declarations apply to physical columns in the `MergeTree` family, `Memory`, `Log`, `TinyLog`, `StripeLog` and `Null`. Use an ordinary table `CHECK` directly when you need to refer to several columns.
 
@@ -2191,7 +2196,7 @@ To transfer a checked column with a literal name such as `` :`city` ``, use a de
 
 Use the name as the entire type of a non-nullable column. In expressions, nested types, and `ALTER TABLE`, use the base type. Creating and dropping definitions require the `CREATE TYPE` and `DROP TYPE` privileges respectively. Replacing a definition requires both privileges.
 
-Grant `SHOW TYPES ON *.*` to let a user inspect the current definitions in `system.user_defined_types`. For example, `SELECT create_query FROM system.user_defined_types WHERE name = 'CustomerId'` returns the current declaration. To see the type and constraints of an existing column after the definition has been replaced or dropped, use `SHOW CREATE TABLE`.
+Grant `SHOW TYPES ON *.*` to let a user read `system.user_defined_types`. Its `create_query` column contains the current `CREATE TYPE` statement. Use `SHOW CREATE TABLE`, `system.columns` and `system.constraints` to inspect the effective schema of an existing table.
 
 ### Create a table with an existing tables schema {#with-a-schema-similar-to-other-table}
 
