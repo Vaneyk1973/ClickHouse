@@ -693,31 +693,19 @@ Columns Set::getSetElements() const
     return result;
 }
 
-std::optional<VectorWithMemoryTracking<String>> Set::tryGetStringKeys(size_t max_keys, size_t max_bytes) const
+bool Set::tryForEachStringKey(size_t max_bytes, absl::FunctionRef<bool(std::string_view)> visit) const
 {
     checkIsCreated();
 
     /// A concurrent spill can replace the table and free the arena backing its string views.
     std::shared_lock lock(rwlock);
-    if (!data || data->type != SetVariants::Type::key_string || isTruncated())
-        return {};
+    if (!data || data->type != SetVariants::Type::key_string || isTruncated() || data->string_pool.usedBytes() > max_bytes)
+        return false;
 
-    const auto & keys = data->key_string->data;
-    if (keys.size() > max_keys)
-        return {};
-
-    /// The table has already deduplicated the keys.
-    VectorWithMemoryTracking<String> result;
-    result.reserve(keys.size());
-    for (const auto & cell : keys)
-    {
-        const auto key = cell.getKey();
-        if (key.size() > max_bytes)
-            return {};
-        max_bytes -= key.size();
-        result.emplace_back(key);
-    }
-    return result;
+    for (const auto & cell : data->key_string->data)
+        if (!visit(cell.getKey()))
+            return false;
+    return true;
 }
 
 static Columns sortSetIndexColumns(const Columns & columns)

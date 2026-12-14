@@ -14,7 +14,9 @@
 #include <Columns/ColumnNullable.h>
 #include <Common/Logger_fwd.h>
 
+#include <absl/functional/function_ref.h>
 #include <optional>
+#include <string_view>
 
 
 namespace DB
@@ -160,9 +162,10 @@ public:
     bool hasSetElements() const { return !set_elements.empty(); }
     Columns getSetElements() const;
 
-    /// Copy the keys of a small, ready single-String set without requiring explicit elements during the build.
-    /// Returns nullopt if the original strings are unavailable or either bound would be exceeded.
-    [[nodiscard]] std::optional<VectorWithMemoryTracking<String>> tryGetStringKeys(size_t max_keys, size_t max_bytes) const;
+    /// Visit distinct strings without materializing explicit elements. The view is valid only during the call.
+    /// Returns false if the keys are unavailable, exceed `max_bytes` in total or the visitor stopped.
+    /// The visitor must not re-enter the set.
+    [[nodiscard]] bool tryForEachStringKey(size_t max_bytes, absl::FunctionRef<bool(std::string_view)> visit) const;
 
     /// The elements of a single-column set viewed as sorted, non-overlapping ranges, built once and
     /// shared afterwards. Deriving them costs one `Field` per element plus an O(N log N) sort, which is

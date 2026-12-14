@@ -2,7 +2,8 @@
 
 #include <filesystem>
 #include <functional>
-#include <optional>
+#include <memory>
+#include <variant>
 
 #include <Common/SharedMutex.h>
 #include <Common/VectorWithMemoryTracking.h>
@@ -14,6 +15,7 @@ namespace DB
 {
 
 class ASTCreateTypeQuery;
+class Set;
 
 /// Server-wide definitions expanded to built-in types by `CREATE TABLE`.
 class UserDefinedTypeCatalog
@@ -27,10 +29,13 @@ public:
     /// Returns a freshly parsed `ASTCreateTypeQuery` or null if the name is absent.
     [[nodiscard]] ASTPtr tryGetDefinition(const String & name) const;
 
-    /// Visit one snapshot of the distinct requested names, or the whole catalog for a null filter.
+    /// A short list allows point lookups. A large set can be matched against the directory without copying its keys.
+    using NameFilter = std::variant<std::monostate, VectorWithMemoryTracking<String>, std::shared_ptr<const Set>>;
+
+    /// Visit one snapshot of the requested names, or the whole catalog for `std::monostate`.
     /// Legacy files require a live directory check. The visitor must not re-enter the catalog.
     void forEachDefinition(
-        const std::optional<VectorWithMemoryTracking<String>> & names,
+        const NameFilter & filter,
         const ContextPtr & context,
         const std::function<void(const ASTCreateTypeQuery &)> & visit) const;
 
