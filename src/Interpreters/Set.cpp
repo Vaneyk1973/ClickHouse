@@ -693,6 +693,32 @@ Columns Set::getSetElements() const
     return result;
 }
 
+std::optional<NameSet> Set::tryGetStringKeys(size_t max_keys, size_t max_bytes) const
+{
+    checkIsCreated();
+
+    /// A concurrent spill can replace the table and free the arena backing its string views.
+    std::shared_lock lock(rwlock);
+    if (!data || data->type != SetVariants::Type::key_string || isTruncated())
+        return {};
+
+    const auto & keys = data->key_string->data;
+    if (keys.size() > max_keys)
+        return {};
+
+    NameSet result;
+    result.reserve(keys.size());
+    for (const auto & cell : keys)
+    {
+        const auto key = cell.getKey();
+        if (key.size() > max_bytes)
+            return {};
+        max_bytes -= key.size();
+        result.emplace(key);
+    }
+    return result;
+}
+
 static Columns sortSetIndexColumns(const Columns & columns)
 {
     Block block_to_sort;

@@ -3,6 +3,7 @@
 #include <QueryPipeline/SizeLimits.h>
 #include <DataTypes/IDataType.h>
 #include <Interpreters/SetKeys.h>
+#include <Core/Names.h>
 #include <Core/PlainRanges.h>
 #include <Storages/MergeTree/BoolMask.h>
 
@@ -159,6 +160,10 @@ public:
     bool hasExplicitSetElements() const;
     bool hasSetElements() const { return !set_elements.empty(); }
     Columns getSetElements() const;
+
+    /// Copy the keys of a small, ready single-String set without requiring explicit elements during the build.
+    /// Returns nullopt if the original strings are unavailable or either bound would be exceeded.
+    [[nodiscard]] std::optional<NameSet> tryGetStringKeys(size_t max_keys, size_t max_bytes) const;
 
     /// The elements of a single-column set viewed as sorted, non-overlapping ranges, built once and
     /// shared afterwards. Deriving them costs one `Field` per element plus an O(N log N) sort, which is

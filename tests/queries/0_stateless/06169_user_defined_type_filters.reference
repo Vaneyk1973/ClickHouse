@@ -6,3 +6,8 @@ CREATE TYPE Sample AS UInt64 CHECK VALUE > 0
 0
 UInt64	Sample
 String	sample
+Sample
+Sample
+sample
+0
+Sample
