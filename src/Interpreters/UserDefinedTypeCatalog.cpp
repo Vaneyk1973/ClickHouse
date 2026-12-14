@@ -216,14 +216,17 @@ std::optional<DefinitionHashes> tryListDefinitionHashes(
 
 bool retainMissingFiles(DefinitionHashes & files, const Set & names, const std::function<bool()> & need_stop)
 {
-    /// Compare live string data and key views with the cost of reading the catalog, independent of hash table capacity.
-    constexpr size_t min_probe_bytes = 1 << 20;
+    /// Charge both the string views and their data, independently of unused hash table capacity.
+    /// At the point lookup threshold allow the same 1 MiB of text plus room for the views.
+    constexpr size_t min_probe_bytes = 2 << 20;
     constexpr size_t bytes_per_file = 4 << 10;
     const size_t budget = std::max(min_probe_bytes, files.hashes.size() * bytes_per_file);
-    if (files.hashes.empty() || names.getTotalRowCount() > budget / sizeof(std::string_view))
+    const auto count = names.getTotalRowCount();
+    if (files.hashes.empty() || count > budget / sizeof(std::string_view))
         return false;
 
-    return names.tryForEachStringKey(budget, [&](std::string_view key)
+    const auto text_budget = budget - count * sizeof(std::string_view);
+    return names.tryForEachStringKey(text_budget, [&](std::string_view key)
     {
         if (need_stop())
             return false;
