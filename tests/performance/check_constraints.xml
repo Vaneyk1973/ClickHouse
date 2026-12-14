@@ -1,0 +1,47 @@
+<test>
+    <!-- Small blocks exercise repeated evaluation of independent checks on a wide input. -->
+    <settings>
+        <max_threads>1</max_threads>
+        <max_insert_threads>1</max_insert_threads>
+        <max_block_size>2048</max_block_size>
+        <min_insert_block_size_rows>0</min_insert_block_size_rows>
+        <min_insert_block_size_bytes>0</min_insert_block_size_bytes>
+    </settings>
+
+    <create_query><![CDATA[
+        CREATE TABLE checked_channels
+        (
+            a UInt64, b UInt64, c UInt64, d UInt64,
+            e UInt64, f UInt64, g UInt64, h UInt64,
+            i UInt64, j UInt64, k UInt64, l UInt64,
+            m UInt64, n UInt64, o UInt64, p UInt64,
+            CONSTRAINT a_min CHECK a > 0, CONSTRAINT a_max CHECK a < 2000000,
+            CONSTRAINT b_min CHECK b > 0, CONSTRAINT b_max CHECK b < 2000000,
+            CONSTRAINT c_min CHECK c > 0, CONSTRAINT c_max CHECK c < 2000000,
+            CONSTRAINT d_min CHECK d > 0, CONSTRAINT d_max CHECK d < 2000000,
+            CONSTRAINT e_min CHECK e > 0, CONSTRAINT e_max CHECK e < 2000000,
+            CONSTRAINT f_min CHECK f > 0, CONSTRAINT f_max CHECK f < 2000000,
+            CONSTRAINT g_min CHECK g > 0, CONSTRAINT g_max CHECK g < 2000000,
+            CONSTRAINT h_min CHECK h > 0, CONSTRAINT h_max CHECK h < 2000000,
+            CONSTRAINT i_min CHECK i > 0, CONSTRAINT i_max CHECK i < 2000000,
+            CONSTRAINT j_min CHECK j > 0, CONSTRAINT j_max CHECK j < 2000000,
+            CONSTRAINT k_min CHECK k > 0, CONSTRAINT k_max CHECK k < 2000000,
+            CONSTRAINT l_min CHECK l > 0, CONSTRAINT l_max CHECK l < 2000000,
+            CONSTRAINT m_min CHECK m > 0, CONSTRAINT m_max CHECK m < 2000000,
+            CONSTRAINT n_min CHECK n > 0, CONSTRAINT n_max CHECK n < 2000000,
+            CONSTRAINT o_min CHECK o > 0, CONSTRAINT o_max CHECK o < 2000000,
+            CONSTRAINT p_min CHECK p > 0, CONSTRAINT p_max CHECK p < 2000000
+        )
+        ENGINE = Null
+    ]]></create_query>
+
+    <query>
+        INSERT INTO checked_channels SELECT
+            number + 1, number + 2, number + 3, number + 4,
+            number + 5, number + 6, number + 7, number + 8,
+            number + 9, number + 10, number + 11, number + 12,
+            number + 13, number + 14, number + 15, number + 16
+        FROM numbers(1048576)
+    </query>
+    <drop_query>DROP TABLE IF EXISTS checked_channels</drop_query>
+</test>

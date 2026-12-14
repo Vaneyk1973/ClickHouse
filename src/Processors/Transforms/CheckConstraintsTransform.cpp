@@ -5,6 +5,7 @@
 #include <DataTypes/DataTypeLowCardinality.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <Common/FieldVisitorToString.h>
+#include <Common/UnorderedSetWithMemoryTracking.h>
 #include <Common/assert_cast.h>
 #include <Common/quoteString.h>
 #include <Common/UTF8Helpers.h>
@@ -14,6 +15,8 @@
 #include <Functions/IFunction.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/ExpressionActions.h>
+
+#include <string_view>
 
 
 namespace DB
@@ -38,6 +41,35 @@ ContextPtr makeStoredDefinitionContext(const ContextPtr & context)
     return copy;
 }
 
+/// A `CHECK` with outputs [result, unchanged input] can run on just its input if no other
+/// column has the result's name. Keep the shared block for collisions: they can affect
+/// a later expression or raise `AMBIGUOUS_COLUMN_NAME` when inserting the result.
+VectorWithMemoryTracking<size_t> getIndependentInputPositions(const Block & header, const ConstraintsExpressions & expressions)
+{
+    if (expressions.size() < 2)
+        return {};
+
+    VectorWithMemoryTracking<size_t> positions;
+    positions.reserve(expressions.size());
+    UnorderedSetWithMemoryTracking<std::string_view> result_names;
+    result_names.reserve(expressions.size());
+    for (const auto & expression : expressions)
+    {
+        const auto & dag = expression->getActionsDAG();
+        const auto & inputs = dag.getInputs();
+        const auto & outputs = dag.getOutputs();
+        if (inputs.size() != 1 || outputs.size() != 2 || outputs.back() != inputs.front())
+            return {};
+
+        const auto position = header.findPositionByName(inputs.front()->result_name);
+        const auto & result = outputs.front()->result_name;
+        if (!position || header.has(result) || !result_names.insert(result).second)
+            return {};
+        positions.push_back(*position);
+    }
+    return positions;
+}
+
 }
 
 CheckConstraintsTransform::CheckConstraintsTransform(
@@ -51,6 +83,7 @@ CheckConstraintsTransform::CheckConstraintsTransform(
     /// Constraints are stored SQL: read table names in them as written.
     , context(makeStoredDefinitionContext(context_))
     , expressions(constraints_.getExpressions(context, header->getNamesAndTypesList()))
+    , independent_input_positions(getIndependentInputPositions(*header, expressions))
 {
 }
 
@@ -84,7 +117,7 @@ void CheckConstraintsTransform::onConsume(Chunk chunk)
             for (const auto & expression : expressions)
                 VirtualColumnUtils::buildSetsForDAG(expression->getActionsDAG(), context);
 
-        Block block_to_calculate = getInputPort().getHeader().cloneWithColumns(chunk.getColumns());
+        Block input = getInputPort().getHeader().cloneWithColumns(chunk.getColumns());
         for (size_t i = 0; i < expressions.size(); ++i)
         {
             /// A cancellation could have landed while the previous constraint was being validated.
@@ -97,7 +130,12 @@ void CheckConstraintsTransform::onConsume(Chunk chunk)
                 return;
             }
 
-            auto constraint_expr = expressions[i];
+            /// Avoid carrying all columns and all previous `CHECK` results through every expression.
+            Block projected;
+            if (!independent_input_positions.empty())
+                projected.insert(input.getByPosition(independent_input_positions[i]));
+            Block & block_to_calculate = independent_input_positions.empty() ? input : projected;
+            const auto & constraint_expr = expressions[i];
             constraint_expr->execute(block_to_calculate, false, false, &getCancellationFlag());
 
             /// `execute` stops between actions when cancelled, so the result column of the
