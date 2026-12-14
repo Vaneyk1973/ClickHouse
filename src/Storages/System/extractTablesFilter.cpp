@@ -16,9 +16,6 @@ namespace DB
 namespace
 {
 
-/// How many names an `IN` list may hold before enumerating everything becomes the cheaper option.
-constexpr size_t MAX_NAMES = 10000;
-
 /// Unwrap ALIAS nodes to reach the underlying node.
 const ActionsDAG::Node * skipAliases(const ActionsDAG::Node * node)
 {
@@ -183,7 +180,7 @@ TablesFilter extractTablesFilter(const ActionsDAG::Node * predicate, const Strin
 
     /// An exact set of names is the most useful thing a database can be told, so look for it
     /// first; it also subsumes the plain `col = '…'` case.
-    if (auto names = VirtualColumnUtils::extractConstantValuesForColumn<String>(predicate, table_name_column, context, MAX_NAMES))
+    if (auto names = VirtualColumnUtils::extractConstantValuesForColumn<String>(predicate, table_name_column, context, MAX_NAMES_IN_TABLE_FILTER))
         return TablesFilter::createIn(*names);
 
     return extractLikeFilter(predicate, table_name_column);
@@ -197,7 +194,7 @@ std::function<bool(const String &)> extractNameFilter(
 
     buildSetsForInSubqueries(predicate, context);
 
-    auto names = VirtualColumnUtils::extractConstantValuesForColumn<String>(predicate, column_name, context, MAX_NAMES);
+    auto names = VirtualColumnUtils::extractConstantValuesForColumn<String>(predicate, column_name, context, MAX_NAMES_IN_TABLE_FILTER);
     if (!names)
         return {};
 

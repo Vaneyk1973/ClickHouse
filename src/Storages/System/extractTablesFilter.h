@@ -7,6 +7,9 @@
 namespace DB
 {
 
+/// Bound the number of point lookups before switching to enumeration.
+inline constexpr size_t MAX_NAMES_IN_TABLE_FILTER = 10'000;
+
 /// Derives what a query asks of the table names of the databases a system table enumerates, from
 /// its filter on the column that holds the table name (`name` in `system.tables`, `table` almost
 /// everywhere else). Recognizes `col = 'a'` and `col IN ('a', 'b')` - including through `OR`, and

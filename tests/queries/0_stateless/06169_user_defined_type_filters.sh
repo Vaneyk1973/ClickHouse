@@ -26,4 +26,13 @@ ${CLICKHOUSE_LOCAL} --path "${catalog}" --multiquery <<'SQL'
         WHERE name IN ('Sample', 'sample', 'Sample', 'missing') ORDER BY name;
     SELECT name FROM system.user_defined_types WHERE name = 'Sample' AND base_type = 'String';
     SELECT name FROM system.user_defined_types WHERE name = 'Unrelated'; -- { serverError CORRUPTED_DATA }
+    SELECT count() FROM system.user_defined_types; -- { serverError CORRUPTED_DATA }
+
+    SET use_index_for_in_with_subqueries = 1, use_index_for_in_with_subqueries_max_values = 0;
+    SELECT name FROM system.user_defined_types WHERE name IN (SELECT 'Sample');
+    SELECT name FROM system.user_defined_types WHERE name IN
+        (SELECT arrayJoin(['Sample', 'sample', 'Sample', 'missing'])) ORDER BY name;
+    SELECT count() FROM system.user_defined_types WHERE name IN (SELECT name FROM system.tables WHERE 0);
+    SELECT name FROM system.user_defined_types WHERE name IN (SELECT 'Unrelated'); -- { serverError CORRUPTED_DATA }
+    SELECT name FROM system.user_defined_types WHERE name LIKE 'Sample';
 SQL
