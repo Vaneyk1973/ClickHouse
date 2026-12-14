@@ -693,7 +693,7 @@ Columns Set::getSetElements() const
     return result;
 }
 
-std::optional<NameSet> Set::tryGetStringKeys(size_t max_keys, size_t max_bytes) const
+std::optional<VectorWithMemoryTracking<String>> Set::tryGetStringKeys(size_t max_keys, size_t max_bytes) const
 {
     checkIsCreated();
 
@@ -706,7 +706,8 @@ std::optional<NameSet> Set::tryGetStringKeys(size_t max_keys, size_t max_bytes) 
     if (keys.size() > max_keys)
         return {};
 
-    NameSet result;
+    /// The table has already deduplicated the keys.
+    VectorWithMemoryTracking<String> result;
     result.reserve(keys.size());
     for (const auto & cell : keys)
     {
@@ -714,7 +715,7 @@ std::optional<NameSet> Set::tryGetStringKeys(size_t max_keys, size_t max_bytes) 
         if (key.size() > max_bytes)
             return {};
         max_bytes -= key.size();
-        result.emplace(key);
+        result.emplace_back(key);
     }
     return result;
 }

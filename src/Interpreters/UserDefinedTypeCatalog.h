@@ -2,9 +2,10 @@
 
 #include <filesystem>
 #include <functional>
+#include <optional>
 
 #include <Common/SharedMutex.h>
-#include <Core/Names.h>
+#include <Common/VectorWithMemoryTracking.h>
 #include <Interpreters/Context_fwd.h>
 #include <Parsers/IAST_fwd.h>
 
@@ -26,10 +27,12 @@ public:
     /// Returns a freshly parsed `ASTCreateTypeQuery` or null if the name is absent.
     [[nodiscard]] ASTPtr tryGetDefinition(const String & name) const;
 
-    /// Visit one snapshot of the requested names, or the whole catalog for a null filter.
+    /// Visit one snapshot of the distinct requested names, or the whole catalog for a null filter.
     /// Legacy files require a live directory check. The visitor must not re-enter the catalog.
     void forEachDefinition(
-        const NameSet * names, const ContextPtr & context, const std::function<void(const ASTCreateTypeQuery &)> & visit) const;
+        const std::optional<VectorWithMemoryTracking<String>> & names,
+        const ContextPtr & context,
+        const std::function<void(const ASTCreateTypeQuery &)> & visit) const;
 
 private:
     const std::filesystem::path directory;

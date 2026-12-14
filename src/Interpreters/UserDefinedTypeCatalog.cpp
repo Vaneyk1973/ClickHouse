@@ -302,13 +302,15 @@ ASTPtr UserDefinedTypeCatalog::tryGetDefinition(const String & name) const
 }
 
 void UserDefinedTypeCatalog::forEachDefinition(
-    const NameSet * names, const ContextPtr & context, const std::function<void(const ASTCreateTypeQuery &)> & visit) const
+    const std::optional<VectorWithMemoryTracking<String>> & names,
+    const ContextPtr & context,
+    const std::function<void(const ASTCreateTypeQuery &)> & visit) const
 {
     if (names && names->empty())
         return;
     if (names && names->size() == 1)
     {
-        if (auto ast = tryGetDefinition(*names->begin()))
+        if (auto ast = tryGetDefinition(names->front()))
             visit(ast->as<const ASTCreateTypeQuery &>());
         return;
     }
