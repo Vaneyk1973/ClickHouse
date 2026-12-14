@@ -1,8 +1,9 @@
 #pragma once
 
 #include <filesystem>
-#include <mutex>
+#include <functional>
 
+#include <Common/SharedMutex.h>
 #include <Core/Names.h>
 #include <Interpreters/Context_fwd.h>
 #include <Parsers/IAST_fwd.h>
@@ -25,14 +26,14 @@ public:
     /// Returns a freshly parsed `ASTCreateTypeQuery` or null if the name is absent.
     [[nodiscard]] ASTPtr tryGetDefinition(const String & name) const;
 
-    /// Read one snapshot of the requested names, or the whole catalog for a null filter.
-    [[nodiscard]] ASTs getDefinitions(const NameSet * names) const;
+    /// Visit one snapshot of the requested names, or the whole catalog for a null filter.
+    /// Legacy files require a live directory check. The visitor must not re-enter the catalog.
+    void forEachDefinition(
+        const NameSet * names, const ContextPtr & context, const std::function<void(const ASTCreateTypeQuery &)> & visit) const;
 
 private:
-    ASTPtr tryGetDefinitionUnlocked(const String & name) const;
-
     const std::filesystem::path directory;
-    mutable std::mutex mutex;
+    mutable SharedMutex mutex;
     bool directory_entry_synced = false;
 };
 
