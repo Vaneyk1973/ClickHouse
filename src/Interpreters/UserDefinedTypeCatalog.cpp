@@ -1,12 +1,17 @@
 #include <Interpreters/UserDefinedTypeCatalog.h>
 
 #include <algorithm>
+#include <mutex>
 #include <optional>
 #include <string_view>
 
 #include <Common/Exception.h>
+#include <Common/SharedLockGuard.h>
 #include <Common/SipHash.h>
 #include <Common/StringUtils.h>
+#include <Common/StringWithMemoryTracking.h>
+#include <Common/UnorderedSetWithMemoryTracking.h>
+#include <Common/VectorWithMemoryTracking.h>
 #include <Common/atomicRename.h>
 #include <Common/escapeForFileName.h>
 #include <Common/filesystemHelpers.h>
@@ -14,9 +19,12 @@
 #include <DataTypes/DataTypeFactory.h>
 #include <Disks/LocalDirectorySyncGuard.h>
 #include <IO/ReadBufferFromFile.h>
-#include <IO/ReadHelpers.h>
 #include <IO/WriteBufferFromFile.h>
+#include <IO/WriteBufferFromStringWithMemoryTracking.h>
 #include <IO/WriteHelpers.h>
+#include <IO/copyData.h>
+#include <Interpreters/Context.h>
+#include <Interpreters/ProcessList.h>
 #include <Interpreters/validateUserDefinedTypeCheck.h>
 #include <Parsers/ASTColumnDeclaration.h>
 #include <Parsers/ASTCreateTypeQuery.h>
@@ -86,9 +94,9 @@ struct DefinitionFile
 /// The hyphen cannot occur in a legacy stem.
 constexpr std::string_view hashed_prefix = "type-";
 
-fs::path hashedDefinitionPath(const fs::path & directory, const String & name)
+String hashedDefinitionFileName(const String & name)
 {
-    return directory / (String(hashed_prefix) + sipHash128String(name) + ".sql");
+    return String(hashed_prefix) + sipHash128String(name) + ".sql";
 }
 
 fs::path legacyDefinitionPath(const fs::path & directory, const String & name)
@@ -109,13 +117,20 @@ bool isHashedDefinitionStem(std::string_view stem)
     throw Exception(ErrorCodes::CORRUPTED_DATA, "Type name {} does not match its metadata file {}", backQuote(stored_name), path.string());
 }
 
-ASTPtr readDefinition(const fs::path & path)
+StringWithMemoryTracking readStatement(const fs::path & path)
 {
     ReadBufferFromFile in(path.string());
-    String statement;
-    readStringUntilEOF(statement, in);
+    StringWithMemoryTracking statement;
+    WriteBufferFromStringWithMemoryTracking out(statement);
+    copyData(in, out);
+    out.finalize();
+    return statement;
+}
+
+ASTPtr parseDefinition(const fs::path & path, std::string_view statement)
+{
     ParserCreateTypeQuery parser;
-    return parseQuery(parser, statement, "in file " + path.string(), 0, 0, 0);
+    return parseQuery(parser, statement.data(), statement.data() + statement.size(), "in file " + path.string(), 0, 0, 0);
 }
 
 bool isLegacyAlias(const fs::path & path, const String & name, const String & stored_name)
@@ -126,23 +141,61 @@ bool isLegacyAlias(const fs::path & path, const String & name, const String & st
     return fs::exists(stored_path) && fs::equivalent(stored_path, path);
 }
 
-DefinitionFile findDefinition(const fs::path & directory, const String & name)
+DefinitionFile findLegacyDefinition(const fs::path & directory, const String & name, const fs::path & hashed_path)
 {
-    const auto hashed_path = hashedDefinitionPath(directory, name);
-    const bool legacy = !fs::exists(hashed_path);
-    const auto path = legacy ? legacyDefinitionPath(directory, name) : hashed_path;
-    if (legacy && !existsOrFileNameTooLong([&] { return fs::exists(path); }))
+    const auto path = legacyDefinitionPath(directory, name);
+    if (!existsOrFileNameTooLong([&] { return fs::exists(path); }))
         return {hashed_path, {}};
 
-    auto ast = readDefinition(path);
+    auto ast = parseDefinition(path, readStatement(path));
     const auto & stored_name = ast->as<const ASTCreateTypeQuery &>().name;
     if (stored_name == name)
         return {path, std::move(ast)};
 
     /// A legacy file can be reached by another spelling. Only its stored name owns it.
-    if (legacy && isLegacyAlias(path, name, stored_name))
+    if (isLegacyAlias(path, name, stored_name))
         return {hashed_path, {}};
     throwDefinitionNameMismatch(path, stored_name);
+}
+
+DefinitionFile findDefinition(const fs::path & directory, const String & name)
+{
+    const auto path = directory / hashedDefinitionFileName(name);
+    if (!fs::exists(path))
+        return findLegacyDefinition(directory, name, path);
+
+    auto ast = parseDefinition(path, readStatement(path));
+    const auto & stored_name = ast->as<const ASTCreateTypeQuery &>().name;
+    if (stored_name != name)
+        throwDefinitionNameMismatch(path, stored_name);
+    return {path, std::move(ast)};
+}
+
+/// For a large `IN` over a small catalog, a bounded directory listing saves two `stat` calls
+/// per miss. Only a complete listing of canonical filenames can rule out a legacy alias.
+std::optional<UnorderedSetWithMemoryTracking<String>> tryListSmallCatalog(
+    const fs::path & directory, size_t num_names, const std::function<bool()> & need_stop)
+{
+    constexpr size_t min_names_to_list = 512;
+    if (num_names < min_names_to_list)
+        return {};
+
+    UnorderedSetWithMemoryTracking<String> files;
+    std::error_code ec;
+    for (fs::directory_iterator it(directory, ec); !ec && it != fs::directory_iterator{}; it.increment(ec))
+    {
+        if (need_stop())
+            return UnorderedSetWithMemoryTracking<String>{};
+        const auto & path = it->path();
+        if (files.size() >= num_names || path.extension() != ".sql" || !isHashedDefinitionStem(path.stem().string()))
+            return {};
+        files.insert(path.filename().string());
+    }
+
+    /// Point lookups may still be allowed when listing the directory is not.
+    if (ec)
+        return {};
+    return files;
 }
 
 void syncCatalogAfterChange(LocalDirectorySyncGuard & directory_sync, const String & name, const char * current_state)
@@ -241,66 +294,114 @@ void UserDefinedTypeCatalog::drop(const String & name, bool if_exists, bool fsyn
 
 ASTPtr UserDefinedTypeCatalog::tryGetDefinition(const String & name) const
 {
-    std::lock_guard lock(mutex);
-    return tryGetDefinitionUnlocked(name);
-}
-
-ASTPtr UserDefinedTypeCatalog::tryGetDefinitionUnlocked(const String & name) const
-{
+    SharedLockGuard lock(mutex);
     auto file = findDefinition(directory, name);
     if (file.query)
         validateBaseType(file.query->as<const ASTCreateTypeQuery &>());
     return std::move(file.query);
 }
 
-ASTs UserDefinedTypeCatalog::getDefinitions(const NameSet * names) const
+void UserDefinedTypeCatalog::forEachDefinition(
+    const NameSet * names, const ContextPtr & context, const std::function<void(const ASTCreateTypeQuery &)> & visit) const
 {
-    std::lock_guard lock(mutex);
-    ASTs definitions;
-    if (names)
+    if (names && names->empty())
+        return;
+    if (names && names->size() == 1)
     {
-        for (const auto & name : *names)
-            if (auto ast = tryGetDefinitionUnlocked(name))
-                definitions.push_back(std::move(ast));
-        return definitions;
+        if (auto ast = tryGetDefinition(*names->begin()))
+            visit(ast->as<const ASTCreateTypeQuery &>());
+        return;
     }
 
-    if (!fs::exists(directory))
-        return definitions;
+    const auto status = context->getProcessListElement();
+    size_t visited = 0;
+    /// Amortize the clock and cancellation mutex over a small batch of files.
+    const auto need_stop = [&] { return status && visited++ % 32 == 0 && !status->checkTimeLimit(); };
 
-    NameSet listed_legacy_names;
-    for (const auto & entry : fs::directory_iterator(directory))
+    /// Keep file contents because a writer can replace or drop a file once we release the lock.
+    struct Statement
     {
-        const auto & path = entry.path();
-        if (path.extension() != ".sql" || !entry.is_regular_file())
-            continue;
+        String file_name;
+        StringWithMemoryTracking sql;
+        const String * requested_name = nullptr;
+    };
+    VectorWithMemoryTracking<Statement> snapshot;
 
-        const auto stem = path.stem().string();
-        const bool hashed = isHashedDefinitionStem(stem);
-        const auto legacy_name = hashed ? String{} : unescapeForFileName(stem);
-        if (!hashed && escapeForFileName(legacy_name) != stem)
-            continue;
+    {
+        SharedLockGuard lock(mutex);
+        if (!fs::exists(directory))
+            return;
 
-        auto ast = readDefinition(path);
-        const auto & query = ast->as<const ASTCreateTypeQuery &>();
-        const auto hashed_path = hashedDefinitionPath(directory, query.name);
-        if (hashed)
+        if (names)
         {
-            if (path != hashed_path)
-                throwDefinitionNameMismatch(path, query.name);
+            const auto files = tryListSmallCatalog(directory, names->size(), need_stop);
+            if (files && files->empty())
+                return;
+            for (const auto & name : *names)
+            {
+                if (need_stop())
+                    return;
+                auto file_name = hashedDefinitionFileName(name);
+                if (files && !files->contains(file_name))
+                    continue;
+                const auto path = directory / file_name;
+                if (fs::exists(path))
+                    snapshot.push_back({std::move(file_name), readStatement(path), &name});
+                else if (auto file = findLegacyDefinition(directory, name, path); file.query)
+                {
+                    const auto & query = file.query->as<const ASTCreateTypeQuery &>();
+                    validateBaseType(query);
+                    visit(query);
+                }
+            }
         }
         else
         {
-            if (legacy_name != query.name && !isLegacyAlias(path, legacy_name, query.name))
-                throwDefinitionNameMismatch(path, query.name);
-            /// Use the stored name for hashed precedence and deduplication even if the directory spells it differently.
-            if (fs::exists(hashed_path) || !listed_legacy_names.insert(query.name).second)
-                continue;
+            UnorderedSetWithMemoryTracking<String> listed_legacy_names;
+            for (const auto & entry : fs::directory_iterator(directory))
+            {
+                if (need_stop())
+                    return;
+                const auto & path = entry.path();
+                if (path.extension() != ".sql" || !entry.is_regular_file())
+                    continue;
+
+                const auto stem = path.stem().string();
+                if (isHashedDefinitionStem(stem))
+                {
+                    snapshot.push_back({path.filename().string(), readStatement(path)});
+                    continue;
+                }
+
+                /// Resolving a legacy alias requires the live directory, including hashed precedence.
+                const auto legacy_name = unescapeForFileName(stem);
+                if (escapeForFileName(legacy_name) != stem)
+                    continue;
+                auto ast = parseDefinition(path, readStatement(path));
+                const auto & query = ast->as<const ASTCreateTypeQuery &>();
+                if (legacy_name != query.name && !isLegacyAlias(path, legacy_name, query.name))
+                    throwDefinitionNameMismatch(path, query.name);
+                if (fs::exists(directory / hashedDefinitionFileName(query.name)) || !listed_legacy_names.insert(query.name).second)
+                    continue;
+                validateBaseType(query);
+                visit(query);
+            }
         }
-        validateBaseType(query);
-        definitions.push_back(std::move(ast));
     }
-    return definitions;
+
+    visited = 0;
+    for (const auto & file : snapshot)
+    {
+        if (need_stop())
+            return;
+        const auto path = directory / file.file_name;
+        const auto ast = parseDefinition(path, file.sql);
+        const auto & query = ast->as<const ASTCreateTypeQuery &>();
+        if (file.requested_name ? query.name != *file.requested_name : file.file_name != hashedDefinitionFileName(query.name))
+            throwDefinitionNameMismatch(path, query.name);
+        validateBaseType(query);
+        visit(query);
+    }
 }
 
 }

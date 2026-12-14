@@ -32,9 +32,8 @@ void StorageSystemUserDefinedTypes::fillData(
 {
     context->checkAccess(AccessType::SHOW_TYPES);
     const auto filter = extractTablesFilter(predicate, "name", context);
-    for (const auto & ast : context->getUserDefinedTypeCatalog().getDefinitions(filter.names.get()))
+    context->getUserDefinedTypeCatalog().forEachDefinition(filter.names.get(), context, [&](const ASTCreateTypeQuery & type)
     {
-        const auto & type = ast->as<const ASTCreateTypeQuery &>();
         size_t index = 0;
         if (columns_mask[0])
             res_columns[index++]->insert(type.name);
@@ -42,7 +41,7 @@ void StorageSystemUserDefinedTypes::fillData(
             res_columns[index++]->insert(type.base_type);
         if (columns_mask[2])
             res_columns[index]->insert(format({context, type}));
-    }
+    });
 }
 
 }
