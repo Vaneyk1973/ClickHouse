@@ -45,7 +45,7 @@ FutureSetPtr getNameSet(const ActionsDAG::Node & predicate)
     return column ? column->getData() : nullptr;
 }
 
-std::shared_ptr<const NameSet> getRequestedNames(const ActionsDAG::Node * predicate, const ContextPtr & context)
+std::optional<VectorWithMemoryTracking<String>> getRequestedNames(const ActionsDAG::Node * predicate, const ContextPtr & context)
 {
     if (!predicate)
         return {};
@@ -72,16 +72,16 @@ std::shared_ptr<const NameSet> getRequestedNames(const ActionsDAG::Node * predic
             size_t limit = MAX_NAMES_IN_TABLE_FILTER;
             if (const size_t configured = settings[Setting::use_index_for_in_with_subqueries_max_values])
                 limit = std::min(limit, configured);
-            if (auto keys = set->tryGetStringKeys(limit, max_name_bytes))
-                return std::make_shared<const NameSet>(std::move(*keys));
-            return {};
+            return set->tryGetStringKeys(limit, max_name_bytes);
         }
     }
 
     auto filter = extractTablesFilter(predicate, "name", context);
     if (filter.kind == TablesFilter::Kind::Like && filter.pattern.find_first_of("%_\\") == String::npos)
-        return std::make_shared<const NameSet>(NameSet{std::move(filter.pattern)});
-    return filter.names;
+        return VectorWithMemoryTracking<String>{filter.pattern};
+    if (filter.names)
+        return VectorWithMemoryTracking<String>(filter.names->begin(), filter.names->end());
+    return {};
 }
 
 }
@@ -105,7 +105,7 @@ void StorageSystemUserDefinedTypes::fillData(
 {
     context->checkAccess(AccessType::SHOW_TYPES);
     const auto names = getRequestedNames(predicate, context);
-    context->getUserDefinedTypeCatalog().forEachDefinition(names.get(), context, [&](const ASTCreateTypeQuery & type)
+    context->getUserDefinedTypeCatalog().forEachDefinition(names, context, [&](const ASTCreateTypeQuery & type)
     {
         size_t index = 0;
         if (columns_mask[0])
