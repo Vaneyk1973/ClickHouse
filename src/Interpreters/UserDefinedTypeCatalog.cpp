@@ -27,6 +27,7 @@
 #include <Common/escapeForFileName.h>
 #include <Common/filesystemHelpers.h>
 #include <Common/quoteString.h>
+#include <Core/Defines.h>
 #include <DataTypes/DataTypeFactory.h>
 #include <Disks/LocalDirectorySyncGuard.h>
 #include <IO/PlatformFileIO.h>
@@ -302,9 +303,9 @@ struct Statement
 
 using Snapshot = VectorWithMemoryTracking<Statement>;
 
-/// Prefer the page cache. Even if the kernel supports `preadNoWait`, a particular
-/// filesystem may not. Remember that for the rest of this lookup.
-Int64 readPrefix(int fd, char * buffer, size_t size, bool & use_nowait)
+/// Only the first read is speculative. A successful `preadNoWait` leaves the
+/// descriptor position unchanged, so continue with positional reads in that case.
+Int64 readStatementPart(int fd, char * buffer, size_t size, size_t offset, bool & use_nowait)
 {
     CurrentMetrics::Increment metric_increment{CurrentMetrics::Read};
     ProfileEvents::increment(ProfileEvents::ReadBufferFromFileDescriptorRead);
@@ -312,8 +313,8 @@ Int64 readPrefix(int fd, char * buffer, size_t size, bool & use_nowait)
     Int64 bytes = -1;
     if (use_nowait)
     {
-        bytes = preadNoWait(fd, buffer, size, 0);
-        if (bytes < 0 && isPreadNoWaitUnavailable(errno))
+        bytes = offset ? platformPRead(fd, buffer, size, offset) : preadNoWait(fd, buffer, size, 0);
+        if (!offset && bytes < 0 && isPreadNoWaitUnavailable(errno))
         {
             use_nowait = false;
             ProfileEvents::increment(ProfileEvents::ReadBufferFromFileDescriptorRead);
@@ -328,6 +329,31 @@ Int64 readPrefix(int fd, char * buffer, size_t size, bool & use_nowait)
     else if (bytes < 0 && error != EAGAIN && error != EINTR)
         ProfileEvents::increment(ProfileEvents::ReadBufferFromFileDescriptorReadFailed);
     return bytes;
+}
+
+/// A short read does not prove that the statement is complete. Keep only a
+/// complete match, otherwise the final snapshot will read it under the lock.
+StringWithMemoryTracking tryCompleteStatement(int fd, std::string_view prefix, bool & use_nowait)
+{
+    PlatformFileVersion info;
+    if (platformFileVersionOfDescriptor(fd, info) != 0 || !info.is_regular_file || info.size < prefix.size())
+        return {};
+
+    StringWithMemoryTracking sql;
+    /// Do not allocate an arbitrary file size up front.
+    sql.reserve(std::min<UInt64>(info.size, DBMS_DEFAULT_BUFFER_SIZE));
+    sql.assign(prefix);
+    while (sql.size() < info.size)
+    {
+        const auto offset = sql.size();
+        const auto count = std::min<UInt64>(info.size - offset, DBMS_DEFAULT_BUFFER_SIZE);
+        sql.resize(offset + count);
+        const auto bytes = readStatementPart(fd, sql.data() + offset, count, offset, use_nowait);
+        if (bytes <= 0)
+            return {};
+        sql.resize(offset + static_cast<size_t>(bytes));
+    }
+    return sql;
 }
 
 /// The catalog may change while we probe. An inconclusive read leaves the choice
@@ -350,24 +376,18 @@ bool tryMatchStoredName(const fs::path & path, UInt128 hash, const Set & names, 
 
     /// Do not read an unrequested, potentially large definition into the snapshot.
     std::array<char, 512> buffer;
-    const auto bytes = readPrefix(fd, buffer.data(), buffer.size(), use_nowait);
+    const auto bytes = readStatementPart(fd, buffer.data(), buffer.size(), 0, use_nowait);
     if (bytes <= 0)
         return false;
-    const auto length = static_cast<size_t>(bytes);
-    const auto name = tryReadStoredName(std::string_view(buffer.data(), length), hash);
+    const std::string_view prefix(buffer.data(), static_cast<size_t>(bytes));
+    const auto name = tryReadStoredName(prefix, hash);
     if (!name)
         return false;
     const auto found = names.tryHasStringKey(*name);
     if (!found.has_value())
         return false;
     if (*found)
-    {
-        /// A short read alone does not establish that the statement is complete.
-        auto & match = matches.emplace_back(Statement{hash, {}});
-        PlatformFileVersion info;
-        if (platformFileVersionOfDescriptor(fd, info) == 0 && info.is_regular_file && info.size == length)
-            match.sql.assign(buffer.data(), length);
-    }
+        matches.push_back({hash, tryCompleteStatement(fd, prefix, use_nowait)});
     return true;
 }
 
