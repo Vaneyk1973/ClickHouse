@@ -693,13 +693,27 @@ Columns Set::getSetElements() const
     return result;
 }
 
+bool Set::hasStringKeysUnlocked() const
+{
+    return data && data->type == SetVariants::Type::key_string && !isTruncated();
+}
+
+std::optional<size_t> Set::tryGetStringKeyCount() const
+{
+    checkIsCreated();
+    std::shared_lock lock(rwlock);
+    if (!hasStringKeysUnlocked())
+        return {};
+    return data->key_string->data.size();
+}
+
 bool Set::tryForEachStringKey(size_t max_bytes, absl::FunctionRef<bool(std::string_view)> visit) const
 {
     checkIsCreated();
 
     /// A concurrent spill can replace the table and free the arena backing its string views.
     std::shared_lock lock(rwlock);
-    if (!data || data->type != SetVariants::Type::key_string || isTruncated() || data->string_pool.usedBytes() > max_bytes)
+    if (!hasStringKeysUnlocked() || data->string_pool.usedBytes() > max_bytes)
         return false;
 
     for (const auto & cell : data->key_string->data)

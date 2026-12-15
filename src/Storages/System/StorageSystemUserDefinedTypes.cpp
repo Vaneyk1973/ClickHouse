@@ -65,16 +65,19 @@ UserDefinedTypeCatalog::NameFilter getRequestedNames(const ActionsDAG::Node * pr
         const auto & types = set->getDataTypes();
         if (types.size() == 1 && isString(types.front()))
         {
-            const auto count = set->getTotalRowCount();
-            if (const size_t limit = settings[Setting::use_index_for_in_with_subqueries_max_values]; limit && count > limit)
+            /// An external set stores hashes instead of strings. Avoid listing the catalog to discover this.
+            const auto count = set->tryGetStringKeyCount();
+            if (!count)
                 return {};
-            if (count > MAX_NAMES_IN_TABLE_FILTER)
+            if (const size_t limit = settings[Setting::use_index_for_in_with_subqueries_max_values]; limit && *count > limit)
+                return {};
+            if (*count > MAX_NAMES_IN_TABLE_FILTER)
                 return set;
 
             /// Bound the copy even for a handful of very long strings.
             constexpr size_t max_name_bytes = 1 << 20;
             VectorWithMemoryTracking<String> names;
-            names.reserve(count);
+            names.reserve(*count);
             const bool complete = set->tryForEachStringKey(max_name_bytes, [&](std::string_view key)
             {
                 names.emplace_back(key);
