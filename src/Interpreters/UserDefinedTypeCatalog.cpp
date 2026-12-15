@@ -50,6 +50,7 @@
 
 namespace CurrentMetrics
 {
+    extern const Metric OpenFileForRead;
     extern const Metric Read;
 }
 
@@ -301,9 +302,37 @@ struct Statement
 
 using Snapshot = VectorWithMemoryTracking<Statement>;
 
-/// The catalog may change while we probe. Only read data already in the page cache.
-/// An inconclusive read leaves the choice of files to the exact key scan.
-bool tryMatchStoredName(const fs::path & path, UInt128 hash, const Set & names, Snapshot & matches)
+/// Prefer the page cache. Even if the kernel supports `preadNoWait`, a particular
+/// filesystem may not. Remember that for the rest of this lookup.
+Int64 readPrefix(int fd, char * buffer, size_t size, bool & use_nowait)
+{
+    CurrentMetrics::Increment metric_increment{CurrentMetrics::Read};
+    ProfileEvents::increment(ProfileEvents::ReadBufferFromFileDescriptorRead);
+    Stopwatch watch;
+    Int64 bytes = -1;
+    if (use_nowait)
+    {
+        bytes = preadNoWait(fd, buffer, size, 0);
+        if (bytes < 0 && isPreadNoWaitUnavailable(errno))
+        {
+            use_nowait = false;
+            ProfileEvents::increment(ProfileEvents::ReadBufferFromFileDescriptorRead);
+        }
+    }
+    if (!use_nowait)
+        bytes = platformRead(fd, buffer, size);
+    const int error = errno;
+    ProfileEvents::increment(ProfileEvents::DiskReadElapsedMicroseconds, watch.elapsedMicroseconds());
+    if (bytes > 0)
+        ProfileEvents::increment(ProfileEvents::ReadBufferFromFileDescriptorReadBytes, bytes);
+    else if (bytes < 0 && error != EAGAIN && error != EINTR)
+        ProfileEvents::increment(ProfileEvents::ReadBufferFromFileDescriptorReadFailed);
+    return bytes;
+}
+
+/// The catalog may change while we probe. An inconclusive read leaves the choice
+/// of files to the exact key scan, which propagates errors for selected files.
+bool tryMatchStoredName(const fs::path & path, UInt128 hash, const Set & names, Snapshot & matches, bool & use_nowait)
 {
     int flags = O_RDONLY | O_CLOEXEC;
 #if defined(O_NOFOLLOW) && defined(O_NONBLOCK)
@@ -321,24 +350,10 @@ bool tryMatchStoredName(const fs::path & path, UInt128 hash, const Set & names, 
 
     /// Do not read an unrequested, potentially large definition into the snapshot.
     std::array<char, 512> buffer;
-    ProfileEvents::increment(ProfileEvents::ReadBufferFromFileDescriptorRead);
-    Stopwatch watch;
-    ssize_t bytes;
-    int error;
-    {
-        CurrentMetrics::Increment read{CurrentMetrics::Read};
-        bytes = preadNoWait(fd, buffer.data(), buffer.size(), 0);
-        error = errno;
-    }
-    ProfileEvents::increment(ProfileEvents::DiskReadElapsedMicroseconds, watch.elapsedMicroseconds());
+    const auto bytes = readPrefix(fd, buffer.data(), buffer.size(), use_nowait);
     if (bytes <= 0)
-    {
-        if (bytes < 0 && error != EAGAIN && error != EINTR && !isPreadNoWaitUnavailable(error))
-            ProfileEvents::increment(ProfileEvents::ReadBufferFromFileDescriptorReadFailed);
         return false;
-    }
     const auto length = static_cast<size_t>(bytes);
-    ProfileEvents::increment(ProfileEvents::ReadBufferFromFileDescriptorReadBytes, length);
     const auto name = tryReadStoredName(std::string_view(buffer.data(), length), hash);
     if (!name)
         return false;
@@ -383,13 +398,14 @@ bool retainMissingFiles(
     /// Near the point lookup limit avoid opening unrelated files. Otherwise
     /// estimate selectivity from a small fraction of keys in hash table order.
     constexpr size_t min_keys_to_sample = 16'384;
-    if (!files.only_hashed || keys.count <= min_keys_to_sample || !preadNoWaitUnavailableReason().empty())
+    if (!files.only_hashed || keys.count <= min_keys_to_sample)
         return names.tryForEachStringKey(keys.bytes, match_hash);
 
     constexpr size_t sample_stride = 64;
     const size_t sample_size = keys.count / sample_stride;
     size_t probes = 0;
     bool read_names = false;
+    Stopwatch watch;
     const bool complete = names.tryForEachStringKey(keys.bytes, [&](std::string_view key)
     {
         if (!match_hash(key))
@@ -406,15 +422,33 @@ bool retainMissingFiles(
 
     /// The sample only chooses the direction. Only remove verified matches,
     /// and do not erase from the hash table while iterating over it.
+    const auto key_scan_ns_per_file = watch.elapsedNanoseconds() * sample_stride / file_count;
     const size_t known = matches.size();
+    bool use_nowait = preadNoWaitUnavailableReason().empty();
     bool scanned = true;
+    size_t files_read = 0;
+    watch.restart();
     for (const auto & cell : files.hashes)
     {
         const auto hash = cell.getKey();
-        if (need_stop() || !tryMatchStoredName(directory / hashedDefinitionFileName(hash), hash, names, matches))
+        if (need_stop() || !tryMatchStoredName(directory / hashedDefinitionFileName(hash), hash, names, matches, use_nowait))
         {
             scanned = false;
             break;
+        }
+
+        /// Without `RWF_NOWAIT`, stop probing cold storage once misses cost
+        /// more than twice the key scan estimate. Ignore sub-millisecond noise.
+        ++files_read;
+        if (!use_nowait && (files_read == 1 || files_read % 8 == 0))
+        {
+            const size_t misses = files_read - (matches.size() - known);
+            const auto spent_on_misses = watch.elapsedNanoseconds() / files_read * misses;
+            if (spent_on_misses > 1'000'000 && spent_on_misses / files_read > 2 * key_scan_ns_per_file)
+            {
+                scanned = false;
+                break;
+            }
         }
     }
     for (size_t i = known; i < matches.size(); ++i)
