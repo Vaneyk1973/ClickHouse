@@ -162,8 +162,17 @@ public:
     bool hasSetElements() const { return !set_elements.empty(); }
     Columns getSetElements() const;
 
-    /// Number of distinct strings available to `tryForEachStringKey`. A later spill can make them unavailable.
-    [[nodiscard]] std::optional<size_t> tryGetStringKeyCount() const;
+    struct StringKeyStats
+    {
+        size_t count;
+        size_t bytes;
+    };
+
+    /// Distinct strings available to `tryForEachStringKey`. A later spill can make them unavailable.
+    [[nodiscard]] std::optional<StringKeyStats> tryGetStringKeyStats() const;
+
+    /// Only rule out a string when the original keys are still available.
+    [[nodiscard]] bool mayContainStringKey(std::string_view key) const;
 
     /// Visit distinct strings without materializing explicit elements. The view is valid only during the call.
     /// Returns false if the keys are unavailable, exceed `max_bytes` in total or the visitor stopped.

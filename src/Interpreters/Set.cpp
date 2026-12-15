@@ -698,13 +698,20 @@ bool Set::hasStringKeysUnlocked() const
     return data && data->type == SetVariants::Type::key_string && !isTruncated();
 }
 
-std::optional<size_t> Set::tryGetStringKeyCount() const
+std::optional<Set::StringKeyStats> Set::tryGetStringKeyStats() const
 {
     checkIsCreated();
     std::shared_lock lock(rwlock);
     if (!hasStringKeysUnlocked())
         return {};
-    return data->key_string->data.size();
+    return StringKeyStats{data->key_string->data.size(), data->string_pool.usedBytes()};
+}
+
+bool Set::mayContainStringKey(std::string_view key) const
+{
+    checkIsCreated();
+    std::shared_lock lock(rwlock);
+    return !hasStringKeysUnlocked() || data->key_string->data.has(key);
 }
 
 bool Set::tryForEachStringKey(size_t max_bytes, absl::FunctionRef<bool(std::string_view)> visit) const
