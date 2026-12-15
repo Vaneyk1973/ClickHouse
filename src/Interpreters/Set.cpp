@@ -707,11 +707,13 @@ std::optional<Set::StringKeyStats> Set::tryGetStringKeyStats() const
     return StringKeyStats{data->key_string->data.size(), data->string_pool.usedBytes()};
 }
 
-bool Set::mayContainStringKey(std::string_view key) const
+std::optional<bool> Set::tryHasStringKey(std::string_view key) const
 {
     checkIsCreated();
     std::shared_lock lock(rwlock);
-    return !hasStringKeysUnlocked() || data->key_string->data.has(key);
+    if (!hasStringKeysUnlocked())
+        return {};
+    return data->key_string->data.has(key);
 }
 
 bool Set::tryForEachStringKey(size_t max_bytes, absl::FunctionRef<bool(std::string_view)> visit) const

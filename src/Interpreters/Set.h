@@ -171,8 +171,8 @@ public:
     /// Distinct strings available to `tryForEachStringKey`. A later spill can make them unavailable.
     [[nodiscard]] std::optional<StringKeyStats> tryGetStringKeyStats() const;
 
-    /// Only rule out a string when the original keys are still available.
-    [[nodiscard]] bool mayContainStringKey(std::string_view key) const;
+    /// Returns `nullopt` if the original strings are no longer available for a lookup.
+    [[nodiscard]] std::optional<bool> tryHasStringKey(std::string_view key) const;
 
     /// Visit distinct strings without materializing explicit elements. The view is valid only during the call.
     /// Returns false if the keys are unavailable, exceed `max_bytes` in total or the visitor stopped.

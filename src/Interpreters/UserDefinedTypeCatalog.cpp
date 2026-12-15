@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -10,6 +11,7 @@
 #include <unistd.h>
 
 #include <base/scope_guard.h>
+#include <Common/CurrentMetrics.h>
 #include <Common/Exception.h>
 #include <Common/HashTable/HashSet.h>
 #include <Common/Hex.h>
@@ -33,6 +35,7 @@
 #include <IO/WriteBufferFromStringWithMemoryTracking.h>
 #include <IO/WriteHelpers.h>
 #include <IO/copyData.h>
+#include <IO/preadNoWait.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/ProcessList.h>
 #include <Interpreters/Set.h>
@@ -45,9 +48,18 @@
 #include <Parsers/parseQuery.h>
 
 
+namespace CurrentMetrics
+{
+    extern const Metric Read;
+}
+
 namespace ProfileEvents
 {
+    extern const Event DiskReadElapsedMicroseconds;
     extern const Event FileOpen;
+    extern const Event ReadBufferFromFileDescriptorRead;
+    extern const Event ReadBufferFromFileDescriptorReadBytes;
+    extern const Event ReadBufferFromFileDescriptorReadFailed;
 }
 
 namespace fs = std::filesystem;
@@ -289,9 +301,8 @@ struct Statement
 
 using Snapshot = VectorWithMemoryTracking<Statement>;
 
-/// The catalog may change while we probe. A missing file, an unfamiliar spelling or
-/// a short read is inconclusive. In that case the caller still has the original set
-/// and can determine which files to open by hashing its keys.
+/// The catalog may change while we probe. Only read data already in the page cache.
+/// An inconclusive read leaves the choice of files to the exact key scan.
 bool tryMatchStoredName(const fs::path & path, UInt128 hash, const Set & names, Snapshot & matches)
 {
     int flags = O_RDONLY | O_CLOEXEC;
@@ -302,55 +313,45 @@ bool tryMatchStoredName(const fs::path & path, UInt128 hash, const Set & names, 
     const int fd = platformOpenFile(path.string(), flags);
     if (fd < 0)
         return false;
-    SCOPE_EXIT({ ::close(fd); });
+    CurrentMetrics::Increment open_file{CurrentMetrics::OpenFileForRead};
+    SCOPE_EXIT({
+        [[maybe_unused]] const int err = ::close(fd);
+        chassert(!err || errno == EINTR);
+    });
 
     /// Do not read an unrequested, potentially large definition into the snapshot.
     std::array<char, 512> buffer;
-    const auto bytes = platformRead(fd, buffer.data(), buffer.size());
+    ProfileEvents::increment(ProfileEvents::ReadBufferFromFileDescriptorRead);
+    Stopwatch watch;
+    ssize_t bytes;
+    int error;
+    {
+        CurrentMetrics::Increment read{CurrentMetrics::Read};
+        bytes = preadNoWait(fd, buffer.data(), buffer.size(), 0);
+        error = errno;
+    }
+    ProfileEvents::increment(ProfileEvents::DiskReadElapsedMicroseconds, watch.elapsedMicroseconds());
     if (bytes <= 0)
+    {
+        if (bytes < 0 && error != EAGAIN && error != EINTR && !isPreadNoWaitUnavailable(error))
+            ProfileEvents::increment(ProfileEvents::ReadBufferFromFileDescriptorReadFailed);
         return false;
+    }
     const auto length = static_cast<size_t>(bytes);
+    ProfileEvents::increment(ProfileEvents::ReadBufferFromFileDescriptorReadBytes, length);
     const auto name = tryReadStoredName(std::string_view(buffer.data(), length), hash);
     if (!name)
         return false;
-    if (names.mayContainStringKey(*name))
+    const auto found = names.tryHasStringKey(*name);
+    if (!found.has_value())
+        return false;
+    if (*found)
     {
         /// A short read alone does not establish that the statement is complete.
         auto & match = matches.emplace_back(Statement{hash, {}});
-        char extra;
-        if (platformRead(fd, &extra, 1) == 0)
+        PlatformFileVersion info;
+        if (platformFileVersionOfDescriptor(fd, info) == 0 && info.is_regular_file && info.size == length)
             match.sql.assign(buffer.data(), length);
-    }
-    return true;
-}
-
-bool tryMatchStoredNames(
-    const DefinitionHashes & files,
-    const Set & names,
-    const fs::path & directory,
-    Snapshot & matches,
-    const std::function<bool()> & need_stop,
-    UInt64 key_scan_ns_per_file)
-{
-    Stopwatch watch;
-    const size_t known = matches.size();
-    size_t probes = 0;
-    for (const auto & cell : files.hashes)
-    {
-        const auto hash = cell.getKey();
-        if (need_stop() || !tryMatchStoredName(directory / hashedDefinitionFileName(hash), hash, names, matches))
-            return false;
-
-        /// Stop speculative reads on cold storage. Attribute only the fraction spent
-        /// on misses to the probe, as matching files have to be read either way.
-        /// Allow a factor of two and a millisecond of scheduling noise.
-        if (++probes % 8 == 0)
-        {
-            const size_t misses = probes - (matches.size() - known);
-            const auto estimated_waste_ns = watch.elapsedNanoseconds() / probes * misses;
-            if (estimated_waste_ns > 1'000'000 && estimated_waste_ns / probes > 2 * key_scan_ns_per_file)
-                return false;
-        }
     }
     return true;
 }
@@ -382,14 +383,13 @@ bool retainMissingFiles(
     /// Near the point lookup limit avoid opening unrelated files. Otherwise
     /// estimate selectivity from a small fraction of keys in hash table order.
     constexpr size_t min_keys_to_sample = 16'384;
-    if (!files.only_hashed || keys.count <= min_keys_to_sample)
+    if (!files.only_hashed || keys.count <= min_keys_to_sample || !preadNoWaitUnavailableReason().empty())
         return names.tryForEachStringKey(keys.bytes, match_hash);
 
     constexpr size_t sample_stride = 64;
     const size_t sample_size = keys.count / sample_stride;
     size_t probes = 0;
     bool read_names = false;
-    Stopwatch watch;
     const bool complete = names.tryForEachStringKey(keys.bytes, [&](std::string_view key)
     {
         if (!match_hash(key))
@@ -404,10 +404,19 @@ bool retainMissingFiles(
     if (!read_names)
         return complete;
 
-    /// The sample only chooses the direction. Each exclusion must be proved.
-    const auto key_scan_ns_per_file = watch.elapsedNanoseconds() * sample_stride / file_count;
+    /// The sample only chooses the direction. Only remove verified matches,
+    /// and do not erase from the hash table while iterating over it.
     const size_t known = matches.size();
-    const bool scanned = tryMatchStoredNames(files, names, directory, matches, need_stop, key_scan_ns_per_file);
+    bool scanned = true;
+    for (const auto & cell : files.hashes)
+    {
+        const auto hash = cell.getKey();
+        if (need_stop() || !tryMatchStoredName(directory / hashedDefinitionFileName(hash), hash, names, matches))
+        {
+            scanned = false;
+            break;
+        }
+    }
     for (size_t i = known; i < matches.size(); ++i)
         files.hashes.erase(matches[i].hash);
     return scanned || names.tryForEachStringKey(keys.bytes, match_hash);
