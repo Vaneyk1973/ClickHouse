@@ -1,15 +1,22 @@
 #include <Interpreters/UserDefinedTypeCatalog.h>
 
 #include <algorithm>
+#include <array>
 #include <mutex>
 #include <optional>
 #include <string_view>
 
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <base/scope_guard.h>
 #include <Common/Exception.h>
 #include <Common/HashTable/HashSet.h>
 #include <Common/Hex.h>
+#include <Common/ProfileEvents.h>
 #include <Common/SharedLockGuard.h>
 #include <Common/SipHash.h>
+#include <Common/Stopwatch.h>
 #include <Common/StringUtils.h>
 #include <Common/StringWithMemoryTracking.h>
 #include <Common/UnorderedSetWithMemoryTracking.h>
@@ -20,6 +27,7 @@
 #include <Common/quoteString.h>
 #include <DataTypes/DataTypeFactory.h>
 #include <Disks/LocalDirectorySyncGuard.h>
+#include <IO/PlatformFileIO.h>
 #include <IO/ReadBufferFromFile.h>
 #include <IO/WriteBufferFromFile.h>
 #include <IO/WriteBufferFromStringWithMemoryTracking.h>
@@ -36,6 +44,11 @@
 #include <Parsers/ParserCreateTypeQuery.h>
 #include <Parsers/parseQuery.h>
 
+
+namespace ProfileEvents
+{
+    extern const Event FileOpen;
+}
 
 namespace fs = std::filesystem;
 
@@ -97,9 +110,14 @@ struct DefinitionFile
 /// The hyphen cannot occur in a legacy stem.
 constexpr std::string_view hashed_prefix = "type-";
 
+String hashedDefinitionFileName(UInt128 hash)
+{
+    return String(hashed_prefix) + getHexUIntLowercase(hash) + ".sql";
+}
+
 String hashedDefinitionFileName(const String & name)
 {
-    return String(hashed_prefix) + sipHash128String(name) + ".sql";
+    return hashedDefinitionFileName(sipHash128(name.data(), name.size()));
 }
 
 fs::path legacyDefinitionPath(const fs::path & directory, const String & name)
@@ -200,8 +218,15 @@ std::optional<DefinitionHashes> tryListDefinitionHashes(
         if (point_lookups && files.hashes.size() >= *point_lookups)
             return {};
         const auto & path = it->path();
-        if (auto hash = path.extension() == ".sql" ? tryParseDefinitionHash(path.stem().string()) : std::nullopt)
+        const bool is_sql = path.extension() == ".sql";
+        if (!is_sql && !point_lookups)
+            continue;
+        if (auto hash = is_sql ? tryParseDefinitionHash(path.stem().string()) : std::nullopt)
+        {
             files.hashes.insert(*hash);
+            if (!point_lookups && !it->is_regular_file(ec))
+                files.only_hashed = false;
+        }
         else if (point_lookups)
             return {};
         else
@@ -214,26 +239,178 @@ std::optional<DefinitionHashes> tryListDefinitionHashes(
     return files;
 }
 
-bool retainMissingFiles(DefinitionHashes & files, const Set & names, const std::function<bool()> & need_stop)
+/// Only skip files for sets within the existing pruning limits. Whether we skip
+/// unrelated metadata is observable if a file is malformed.
+bool canFilterFiles(const Set::StringKeyStats & keys, size_t file_count)
 {
-    /// Even a short key needs a string view and a 128-bit hash probe.
-    constexpr size_t bytes_per_probe = sizeof(std::string_view) + sizeof(UInt128);
     constexpr size_t min_text_bytes = 1 << 20;
     constexpr size_t bytes_per_file = 4 << 10;
-    const size_t budget = min_text_bytes + files.hashes.size() * bytes_per_file;
-    const auto count = names.getTotalRowCount();
-    if (files.hashes.empty() || count > budget / bytes_per_probe)
+    const size_t budget = min_text_bytes + file_count * bytes_per_file;
+    return file_count && keys.count <= budget / (sizeof(std::string_view) + sizeof(UInt128))
+        && keys.bytes <= std::max(min_text_bytes, budget - keys.count * sizeof(std::string_view));
+}
+
+/// Compare the work of visiting the string table with the files we could avoid
+/// opening. Each entry has a string view and a saved hash in addition to the key.
+/// One cached metadata read costs roughly 64 probes before counting key bytes.
+bool preferReadingNames(const Set::StringKeyStats & keys, size_t expected_misses)
+{
+    constexpr size_t entry_bytes = sizeof(std::string_view) + sizeof(size_t);
+    constexpr size_t bytes_per_file = 64 * entry_bytes;
+    return keys.count * entry_bytes + keys.bytes > expected_misses * bytes_per_file;
+}
+
+/// Only trust a name if the normalized statement agrees with the canonical file name.
+/// Other spellings and damaged statements require checking the hash against the set.
+std::optional<std::string_view> tryReadStoredName(std::string_view statement, UInt128 hash)
+{
+    constexpr std::string_view prefix = "CREATE TYPE ";
+    if (!statement.starts_with(prefix))
+        return {};
+    statement.remove_prefix(prefix.size());
+    const auto end = statement.find(' ');
+    if (end == std::string_view::npos || !statement.substr(end).starts_with(" AS "))
+        return {};
+    auto name = statement.substr(0, end);
+    if (name.size() >= 2 && name.front() == '`' && name.back() == '`')
+        name = name.substr(1, name.size() - 2);
+    if (sipHash128(name.data(), name.size()) != hash)
+        return {};
+    return name;
+}
+
+struct Statement
+{
+    UInt128 hash;
+    /// Empty until we have the full definition for this snapshot.
+    StringWithMemoryTracking sql;
+    const String * requested_name = nullptr;
+};
+
+using Snapshot = VectorWithMemoryTracking<Statement>;
+
+/// The catalog may change while we probe. A missing file, an unfamiliar spelling or
+/// a short read is inconclusive. In that case the caller still has the original set
+/// and can determine which files to open by hashing its keys.
+bool tryMatchStoredName(const fs::path & path, UInt128 hash, const Set & names, Snapshot & matches)
+{
+    int flags = O_RDONLY | O_CLOEXEC;
+#if defined(O_NOFOLLOW) && defined(O_NONBLOCK)
+    flags |= O_NOFOLLOW | O_NONBLOCK;
+#endif
+    ProfileEvents::increment(ProfileEvents::FileOpen);
+    const int fd = platformOpenFile(path.string(), flags);
+    if (fd < 0)
+        return false;
+    SCOPE_EXIT({ ::close(fd); });
+
+    /// Do not read an unrequested, potentially large definition into the snapshot.
+    std::array<char, 512> buffer;
+    const auto bytes = platformRead(fd, buffer.data(), buffer.size());
+    if (bytes <= 0)
+        return false;
+    const auto length = static_cast<size_t>(bytes);
+    const auto name = tryReadStoredName(std::string_view(buffer.data(), length), hash);
+    if (!name)
+        return false;
+    if (names.mayContainStringKey(*name))
+    {
+        /// A short read alone does not establish that the statement is complete.
+        auto & match = matches.emplace_back(Statement{hash, {}});
+        char extra;
+        if (platformRead(fd, &extra, 1) == 0)
+            match.sql.assign(buffer.data(), length);
+    }
+    return true;
+}
+
+bool tryMatchStoredNames(
+    const DefinitionHashes & files,
+    const Set & names,
+    const fs::path & directory,
+    Snapshot & matches,
+    const std::function<bool()> & need_stop,
+    UInt64 key_scan_ns_per_file)
+{
+    Stopwatch watch;
+    const size_t known = matches.size();
+    size_t probes = 0;
+    for (const auto & cell : files.hashes)
+    {
+        const auto hash = cell.getKey();
+        if (need_stop() || !tryMatchStoredName(directory / hashedDefinitionFileName(hash), hash, names, matches))
+            return false;
+
+        /// Stop speculative reads on cold storage. Attribute only the fraction spent
+        /// on misses to the probe, as matching files have to be read either way.
+        /// Allow a factor of two and a millisecond of scheduling noise.
+        if (++probes % 8 == 0)
+        {
+            const size_t misses = probes - (matches.size() - known);
+            const auto estimated_waste_ns = watch.elapsedNanoseconds() / probes * misses;
+            if (estimated_waste_ns > 1'000'000 && estimated_waste_ns / probes > 2 * key_scan_ns_per_file)
+                return false;
+        }
+    }
+    return true;
+}
+
+/// Move matches out of the directory listing. Once complete, the remaining hashes
+/// are safe to skip even if we have to list the directory again after concurrent DDL.
+bool retainMissingFiles(
+    DefinitionHashes & files,
+    const Set & names,
+    const Set::StringKeyStats & keys,
+    const fs::path & directory,
+    Snapshot & matches,
+    const std::function<bool()> & need_stop)
+{
+    const size_t file_count = files.hashes.size();
+    if (!canFilterFiles(keys, file_count))
         return false;
 
-    /// Keep the point lookup allowance for the key text even in a small catalog.
-    const auto text_budget = std::max(min_text_bytes, budget - count * sizeof(std::string_view));
-    return names.tryForEachStringKey(text_budget, [&](std::string_view key)
+    const auto match_hash = [&](std::string_view key)
     {
         if (need_stop())
             return false;
-        files.hashes.erase(sipHash128(key.data(), key.size()));
+        const auto hash = sipHash128(key.data(), key.size());
+        if (files.hashes.erase(hash))
+            matches.push_back({hash, {}});
         return !files.hashes.empty();
+    };
+
+    /// Near the point lookup limit avoid opening unrelated files. Otherwise
+    /// estimate selectivity from a small fraction of keys in hash table order.
+    constexpr size_t min_keys_to_sample = 16'384;
+    if (!files.only_hashed || keys.count <= min_keys_to_sample)
+        return names.tryForEachStringKey(keys.bytes, match_hash);
+
+    constexpr size_t sample_stride = 64;
+    const size_t sample_size = keys.count / sample_stride;
+    size_t probes = 0;
+    bool read_names = false;
+    Stopwatch watch;
+    const bool complete = names.tryForEachStringKey(keys.bytes, [&](std::string_view key)
+    {
+        if (!match_hash(key))
+            return false;
+        if (++probes == sample_size)
+        {
+            const auto expected_hits = std::min(file_count, matches.size() * sample_stride);
+            read_names = preferReadingNames(keys, file_count - expected_hits);
+        }
+        return !read_names;
     });
+    if (!read_names)
+        return complete;
+
+    /// The sample only chooses the direction. Each exclusion must be proved.
+    const auto key_scan_ns_per_file = watch.elapsedNanoseconds() * sample_stride / file_count;
+    const size_t known = matches.size();
+    const bool scanned = tryMatchStoredNames(files, names, directory, matches, need_stop, key_scan_ns_per_file);
+    for (size_t i = known; i < matches.size(); ++i)
+        files.hashes.erase(matches[i].hash);
+    return scanned || names.tryForEachStringKey(keys.bytes, match_hash);
 }
 
 void syncCatalogAfterChange(LocalDirectorySyncGuard & directory_sync, const String & name, const char * current_state)
@@ -298,6 +475,7 @@ void UserDefinedTypeCatalog::create(const ASTCreateTypeQuery & query, const Cont
             fs::rename(temporary_path, file_path);
         else
             renameNoReplace(temporary_path, file_path.string());
+        ++metadata_version;
         if (directory_sync)
             syncCatalogAfterChange(*directory_sync, query.name, "has the new definition");
     }
@@ -324,8 +502,12 @@ void UserDefinedTypeCatalog::drop(const String & name, bool if_exists, bool fsyn
     std::optional<LocalDirectorySyncGuard> directory_sync;
     if (fsync_metadata)
         directory_sync.emplace(directory.string());
-    if (query && !fs::remove(path) && !if_exists)
-        throw Exception(ErrorCodes::UNKNOWN_TYPE, "User-defined type {} doesn't exist", backQuote(name));
+    if (query)
+    {
+        if (!fs::remove(path) && !if_exists)
+            throw Exception(ErrorCodes::UNKNOWN_TYPE, "User-defined type {} doesn't exist", backQuote(name));
+        ++metadata_version;
+    }
     if (directory_sync)
         syncCatalogAfterChange(*directory_sync, name, "is absent");
 }
@@ -359,44 +541,58 @@ void UserDefinedTypeCatalog::forEachDefinition(
     /// Amortize the clock and cancellation mutex over a small batch of files.
     const auto need_stop = [&] { return status && visited++ % 32 == 0 && !status->checkTimeLimit(); };
 
-    /// Keep only proven misses. A file created while we probe the set must still be read in the final snapshot.
+    Snapshot snapshot;
+    std::optional<UInt64> listed_version;
     std::optional<DefinitionHashes> excluded;
-    if (const auto * large_set = std::get_if<ConstSetPtr>(&filter))
+    const auto * large_set = std::get_if<ConstSetPtr>(&filter);
+    if (const auto keys = large_set ? (*large_set)->tryGetStringKeyStats() : std::nullopt)
     {
         {
             SharedLockGuard lock(mutex);
             if (!fs::exists(directory))
                 return;
             excluded = tryListDefinitionHashes(directory, std::nullopt, need_stop);
+            if (excluded && excluded->only_hashed)
+                listed_version = metadata_version;
         }
 
-        /// Never hold the catalog lock while visiting an arbitrarily large set. A spill can hide the original keys.
-        if (excluded)
+        /// Never hold the catalog lock while computing the intersection.
+        if (excluded && !retainMissingFiles(*excluded, **large_set, *keys, directory, snapshot, need_stop))
         {
-            const auto before = excluded->hashes.size();
-            if (!retainMissingFiles(*excluded, **large_set, need_stop))
-                excluded.reset();
-            else if (excluded->only_hashed && excluded->hashes.size() == before)
-                return; /// The first directory snapshot already proves the intersection empty.
+            if (listed_version)
+            {
+                for (const auto & cell : excluded->hashes)
+                {
+                    if (need_stop())
+                        return;
+                    snapshot.push_back({cell.getKey(), {}});
+                }
+            }
+            excluded.reset();
         }
+        if (listed_version && snapshot.empty())
+            return; /// The first directory snapshot already proves the intersection empty.
         visited = 0;
     }
 
-    /// Keep file contents because a writer can replace or drop a file once we release the lock.
-    struct Statement
-    {
-        String file_name;
-        StringWithMemoryTracking sql;
-        const String * requested_name = nullptr;
-    };
-    VectorWithMemoryTracking<Statement> snapshot;
-
+    /// A writer may have replaced files or added new matches during the probe.
+    /// Only reuse the listing and the captured statements if the version still matches.
     {
         SharedLockGuard lock(mutex);
         if (!fs::exists(directory))
             return;
 
-        if (names)
+        if (listed_version && *listed_version == metadata_version)
+        {
+            for (auto & file : snapshot)
+            {
+                if (need_stop())
+                    return;
+                if (file.sql.empty())
+                    file.sql = readStatement(directory / hashedDefinitionFileName(file.hash));
+            }
+        }
+        else if (names)
         {
             const auto files = tryListDefinitionHashes(directory, names->size(), need_stop);
             if (files && files->hashes.empty())
@@ -405,12 +601,12 @@ void UserDefinedTypeCatalog::forEachDefinition(
             {
                 if (need_stop())
                     return;
-                if (files && !files->hashes.has(sipHash128(name.data(), name.size())))
+                const auto hash = sipHash128(name.data(), name.size());
+                if (files && !files->hashes.has(hash))
                     continue;
-                auto file_name = hashedDefinitionFileName(name);
-                const auto path = directory / file_name;
+                const auto path = directory / hashedDefinitionFileName(hash);
                 if (fs::exists(path))
-                    snapshot.push_back({std::move(file_name), readStatement(path), &name});
+                    snapshot.push_back({hash, readStatement(path), &name});
                 else if (auto file = findLegacyDefinition(directory, name, path); file.query)
                 {
                     const auto & query = file.query->as<const ASTCreateTypeQuery &>();
@@ -421,6 +617,7 @@ void UserDefinedTypeCatalog::forEachDefinition(
         }
         else
         {
+            snapshot.clear();
             UnorderedSetWithMemoryTracking<String> listed_legacy_names;
             for (const auto & entry : fs::directory_iterator(directory))
             {
@@ -435,7 +632,7 @@ void UserDefinedTypeCatalog::forEachDefinition(
                 {
                     if (excluded && excluded->hashes.has(*hash))
                         continue;
-                    snapshot.push_back({path.filename().string(), readStatement(path)});
+                    snapshot.push_back({*hash, readStatement(path)});
                     continue;
                 }
 
@@ -460,10 +657,10 @@ void UserDefinedTypeCatalog::forEachDefinition(
     {
         if (need_stop())
             return;
-        const auto path = directory / file.file_name;
+        const auto path = directory / hashedDefinitionFileName(file.hash);
         const auto ast = parseDefinition(path, file.sql);
         const auto & query = ast->as<const ASTCreateTypeQuery &>();
-        if (file.requested_name ? query.name != *file.requested_name : file.file_name != hashedDefinitionFileName(query.name))
+        if (file.requested_name ? query.name != *file.requested_name : file.hash != sipHash128(query.name.data(), query.name.size()))
             throwDefinitionNameMismatch(path, query.name);
         validateBaseType(query);
         visit(query);

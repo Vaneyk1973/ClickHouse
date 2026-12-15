@@ -42,6 +42,8 @@ public:
 private:
     const std::filesystem::path directory;
     mutable SharedMutex mutex;
+    /// Protected by `mutex`. Advance after publishing a DDL change, before a directory sync can fail.
+    UInt64 metadata_version = 0;
     bool directory_entry_synced = false;
 };
 
