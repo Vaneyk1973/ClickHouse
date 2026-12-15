@@ -162,6 +162,9 @@ public:
     bool hasSetElements() const { return !set_elements.empty(); }
     Columns getSetElements() const;
 
+    /// Number of distinct strings available to `tryForEachStringKey`. A later spill can make them unavailable.
+    [[nodiscard]] std::optional<size_t> tryGetStringKeyCount() const;
+
     /// Visit distinct strings without materializing explicit elements. The view is valid only during the call.
     /// Returns false if the keys are unavailable, exceed `max_bytes` in total or the visitor stopped.
     /// The visitor must not re-enter the set.
@@ -201,6 +204,9 @@ public:
     const size_t max_elements_to_fill;
 
 private:
+    /// Requires `rwlock`. A truncated set cannot be used to exclude candidates.
+    bool hasStringKeysUnlocked() const;
+
     size_t keys_size = 0;
     Sizes key_sizes;
 
