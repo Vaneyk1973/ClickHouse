@@ -44,7 +44,8 @@ ContextPtr makeStoredDefinitionContext(const ContextPtr & context)
 /// Each isolated check must preserve the physical columns and must not shadow one.
 /// Keep all producers of a repeated name on the shared block. `Block::insert` checks
 /// their types and constant values against one another, in evaluation order.
-VectorWithMemoryTracking<bool> getIndependentChecks(const Block & header, const ConstraintsExpressions & expressions)
+VectorWithMemoryTracking<bool> getIndependentChecks(
+    const Block & header, const ASTs & constraints, const ConstraintsExpressions & expressions)
 {
     if (expressions.size() < 2 || !header.columns() || header.getIndexByName().size() != header.columns())
         return {};
@@ -58,11 +59,19 @@ VectorWithMemoryTracking<bool> getIndependentChecks(const Block & header, const 
         if (dag.hasArrayJoin())
             return {};
 
+        /// A projection such as `untuple(t)` can expand to several outputs and lose its
+        /// original name. In that case the result lookup can read a different column
+        /// from the shared block, or report all its names in the exception.
+        const auto & outputs = dag.getOutputs();
+        const auto & constraint = constraints[i]->as<const ASTConstraintDeclaration &>();
+        if (outputs.empty() || outputs.front()->result_name != constraint.expr->getColumnName())
+            return {};
+
         for (const auto * input : dag.getInputs())
             if (!header.has(input->result_name) || !expressions[i]->getSampleBlock().has(input->result_name))
                 return {};
 
-        for (const auto * output : dag.getOutputs())
+        for (const auto * output : outputs)
         {
             if (output->type == ActionsDAG::ActionType::INPUT)
                 continue;
@@ -94,7 +103,7 @@ CheckConstraintsTransform::CheckConstraintsTransform(
     /// Constraints are stored SQL: read table names in them as written.
     , context(makeStoredDefinitionContext(context_))
     , expressions(constraints_.getExpressions(context, header->getNamesAndTypesList()))
-    , independent_checks(getIndependentChecks(*header, expressions))
+    , independent_checks(getIndependentChecks(*header, constraints_to_check, expressions))
 {
 }
 
@@ -165,7 +174,10 @@ void CheckConstraintsTransform::onConsume(Chunk chunk)
 
             auto * constraint_ptr = constraints_to_check[i]->as<ASTConstraintDeclaration>();
 
-            ColumnWithTypeAndName res_column = block_to_calculate.getByName(constraint_ptr->expr->getColumnName());
+            /// For isolated checks we already matched the first output name to the AST.
+            const auto & res_column = independent
+                ? projected.getByName(constraint_expr->getActionsDAG().getOutputs().front()->result_name)
+                : input.getByName(constraint_ptr->expr->getColumnName());
 
             auto result_type = removeNullable(removeLowCardinality(res_column.type));
 

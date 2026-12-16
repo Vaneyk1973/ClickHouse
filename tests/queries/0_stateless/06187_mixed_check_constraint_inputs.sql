@@ -14,7 +14,7 @@ CREATE TABLE mixed_checks
     CONSTRAINT inside CHECK value BETWEEN lo AND hi
 ) ENGINE = Memory;
 
--- The two checks on lo share a result name. The other checks need the
+-- The two checks on `lo` share a result name. The other checks need the
 -- original inputs even after the shared block has changed column order.
 INSERT INTO mixed_checks VALUES ('a', 1, 4, 2), ('b', 5, 6, 6);
 INSERT INTO mixed_checks VALUES ('bad', 0, 4, 2); -- { serverError VIOLATED_CONSTRAINT }

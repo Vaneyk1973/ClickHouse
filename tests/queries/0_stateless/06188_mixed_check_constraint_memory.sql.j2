@@ -11,7 +11,7 @@ CREATE TABLE mixed_check_memory
     CONSTRAINT ordered CHECK y > x
 ) ENGINE = Memory;
 
--- Retaining all 128 UInt8 results for this one block would take 32 MiB.
+-- Retaining all 128 `UInt8` results for this one block would take 32 MiB.
 INSERT INTO mixed_check_memory
 SELECT toInt64(number * 2), toInt64(number * 2 + 1) FROM numbers(262144)
 SETTINGS max_threads = 1, max_insert_threads = 1, max_block_size = 262144,
