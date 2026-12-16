@@ -32,7 +32,8 @@ ${CLICKHOUSE_LOCAL} --path "${catalog}" --multiquery <<'SQL'
     SELECT name FROM system.user_defined_types WHERE name IN (SELECT 'Sample');
     SELECT name FROM system.user_defined_types WHERE name IN
         (SELECT arrayJoin(['Sample', 'sample', 'Sample', 'missing'])) ORDER BY name;
-    SELECT count() FROM system.user_defined_types WHERE name IN (SELECT name FROM system.tables WHERE 0);
+    SELECT count() FROM system.user_defined_types WHERE name IN
+        (SELECT name FROM system.tables WHERE database = currentDatabase() AND 0);
     SELECT name FROM system.user_defined_types WHERE name IN (SELECT 'Unrelated'); -- { serverError CORRUPTED_DATA }
     SELECT name FROM system.user_defined_types WHERE name LIKE 'Sample';
 SQL
