@@ -33,11 +33,12 @@ public:
     using NameFilter = std::variant<std::monostate, VectorWithMemoryTracking<String>, std::shared_ptr<const Set>>;
 
     /// Visit one snapshot of the requested names, or the whole catalog for `std::monostate`.
+    /// The second argument estimates total SQL bytes for the captured files, or zero for a direct lookup.
     /// Legacy files require a live directory check. The visitor must not re-enter the catalog.
     void forEachDefinition(
         const NameFilter & filter,
         const ContextPtr & context,
-        const std::function<void(const ASTCreateTypeQuery &)> & visit) const;
+        const std::function<void(const ASTCreateTypeQuery &, size_t)> & visit) const;
 
 private:
     const std::filesystem::path directory;
