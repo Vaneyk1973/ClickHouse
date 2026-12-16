@@ -134,8 +134,10 @@ void StorageSystemUserDefinedTypes::fillData(
             const size_t next_size = chars.size() + sql.size();
             /// Quoting and masking can change the length. Only use the estimate to
             /// cap a large allocation that the next row would trigger anyway.
+            /// Compare the actual padded allocation sizes used by `ColumnString`.
+            constexpr size_t padding = ColumnString::Chars::pad_left + ColumnString::Chars::pad_right;
             if (next_size >= DBMS_DEFAULT_BUFFER_SIZE && next_size > chars.capacity() && next_size <= sql_bytes
-                && sql_bytes < roundUpToPowerOfTwoOrZero(next_size + 1))
+                && sql_bytes + padding < roundUpToPowerOfTwoOrZero(next_size + padding))
                 chars.reserve_exact(sql_bytes);
             column.insertData(sql.data(), sql.size());
         }
