@@ -1,5 +1,5 @@
 <test>
-    <!-- Independent, multi-column, constant and repeated checks in the same INSERT. -->
+    <!-- Independent, multi-column, constant and repeated checks in the same `INSERT`. -->
     <settings>
         <max_threads>1</max_threads>
         <max_insert_threads>1</max_insert_threads>
