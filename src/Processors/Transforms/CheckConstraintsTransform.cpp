@@ -5,7 +5,7 @@
 #include <DataTypes/DataTypeLowCardinality.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <Common/FieldVisitorToString.h>
-#include <Common/UnorderedSetWithMemoryTracking.h>
+#include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/assert_cast.h>
 #include <Common/quoteString.h>
 #include <Common/UTF8Helpers.h>
@@ -41,33 +41,44 @@ ContextPtr makeStoredDefinitionContext(const ContextPtr & context)
     return copy;
 }
 
-/// A `CHECK` with outputs [result, unchanged input] can run on just its input if no other
-/// column has the result's name. Keep the shared block for collisions: they can affect
-/// a later expression or raise `AMBIGUOUS_COLUMN_NAME` when inserting the result.
-VectorWithMemoryTracking<size_t> getIndependentInputPositions(const Block & header, const ConstraintsExpressions & expressions)
+/// Each isolated check must preserve the physical columns and must not shadow one.
+/// Keep all producers of a repeated name on the shared block. `Block::insert` checks
+/// their types and constant values against one another, in evaluation order.
+VectorWithMemoryTracking<bool> getIndependentChecks(const Block & header, const ConstraintsExpressions & expressions)
 {
-    if (expressions.size() < 2)
+    if (expressions.size() < 2 || !header.columns() || header.getIndexByName().size() != header.columns())
         return {};
 
-    VectorWithMemoryTracking<size_t> positions;
-    positions.reserve(expressions.size());
-    UnorderedSetWithMemoryTracking<std::string_view> result_names;
-    result_names.reserve(expressions.size());
-    for (const auto & expression : expressions)
+    VectorWithMemoryTracking<bool> independent(expressions.size(), true);
+    UnorderedMapWithMemoryTracking<std::string_view, size_t> first_producer;
+    first_producer.reserve(expressions.size());
+    for (size_t i = 0; i < expressions.size(); ++i)
     {
-        const auto & dag = expression->getActionsDAG();
-        const auto & inputs = dag.getInputs();
-        const auto & outputs = dag.getOutputs();
-        if (inputs.size() != 1 || outputs.size() != 2 || outputs.back() != inputs.front())
+        const auto & dag = expressions[i]->getActionsDAG();
+        if (dag.hasArrayJoin())
             return {};
 
-        const auto position = header.findPositionByName(inputs.front()->result_name);
-        const auto & result = outputs.front()->result_name;
-        if (!position || header.has(result) || !result_names.insert(result).second)
-            return {};
-        positions.push_back(*position);
+        for (const auto * input : dag.getInputs())
+            if (!header.has(input->result_name) || !expressions[i]->getSampleBlock().has(input->result_name))
+                return {};
+
+        for (const auto * output : dag.getOutputs())
+        {
+            if (output->type == ActionsDAG::ActionType::INPUT)
+                continue;
+            const auto & name = output->result_name;
+            if (header.has(name))
+                return {};
+
+            auto [it, inserted] = first_producer.emplace(name, i);
+            if (!inserted)
+            {
+                independent[i] = false;
+                independent[it->second] = false;
+            }
+        }
     }
-    return positions;
+    return independent;
 }
 
 }
@@ -83,7 +94,7 @@ CheckConstraintsTransform::CheckConstraintsTransform(
     /// Constraints are stored SQL: read table names in them as written.
     , context(makeStoredDefinitionContext(context_))
     , expressions(constraints_.getExpressions(context, header->getNamesAndTypesList()))
-    , independent_input_positions(getIndependentInputPositions(*header, expressions))
+    , independent_checks(getIndependentChecks(*header, expressions))
 {
 }
 
@@ -130,12 +141,18 @@ void CheckConstraintsTransform::onConsume(Chunk chunk)
                 return;
             }
 
-            /// Avoid carrying all columns and all previous `CHECK` results through every expression.
-            Block projected;
-            if (!independent_input_positions.empty())
-                projected.insert(input.getByPosition(independent_input_positions[i]));
-            Block & block_to_calculate = independent_input_positions.empty() ? input : projected;
             const auto & constraint_expr = expressions[i];
+            const bool independent = !independent_checks.empty() && independent_checks[i];
+            Block projected;
+            if (independent)
+            {
+                /// A shared check can reorder columns. Resolve inputs on the current block.
+                for (const auto * column : constraint_expr->getActionsDAG().getInputs())
+                    projected.insertUnique(input.getByName(column->result_name));
+                if (!projected.columns())
+                    projected.setRowsWithoutColumns(chunk.getNumRows());
+            }
+            Block & block_to_calculate = independent ? projected : input;
             constraint_expr->execute(block_to_calculate, false, false, &getCancellationFlag());
 
             /// `execute` stops between actions when cancelled, so the result column of the
