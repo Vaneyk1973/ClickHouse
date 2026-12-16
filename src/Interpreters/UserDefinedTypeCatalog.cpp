@@ -163,9 +163,18 @@ bool readStatementTail(StringWithMemoryTracking & sql, UInt64 file_size, const a
     while (offset < file_size)
     {
         const auto end = offset + std::min<UInt64>(file_size - offset, DBMS_DEFAULT_BUFFER_SIZE);
-        /// Cap the final doubling without trusting an arbitrary file size up front.
-        if (end > sql.capacity() && file_size - sql.capacity() <= sql.capacity())
-            sql.reserve(file_size);
+        /// Once a full block has arrived, avoid repeatedly copying large definitions.
+        /// Bound the speculative reservation even if the file size is stale. Beyond
+        /// that bound keep geometric growth and cap only the final doubling.
+        constexpr size_t max_early_reserve = 32 * DBMS_DEFAULT_BUFFER_SIZE;
+        const size_t capacity = sql.capacity();
+        if (end > capacity)
+        {
+            if (file_size - capacity <= capacity)
+                sql.reserve(file_size);
+            else if (offset >= DBMS_DEFAULT_BUFFER_SIZE && capacity < max_early_reserve)
+                sql.reserve(std::min<UInt64>(file_size, max_early_reserve));
+        }
         sql.resize(end);
         while (offset < end)
         {
