@@ -1,8 +1,12 @@
 #include <Storages/ConstraintsDescription.h>
 #include <Storages/ColumnsDescription.h>
 
+#include <Common/StringUtils.h>
+#include <Common/UnorderedMapWithMemoryTracking.h>
+#include <Common/checkStackSize.h>
 #include <Common/quoteString.h>
 #include <Core/Block.h>
+#include <DataTypes/IDataType.h>
 #include <Interpreters/ComparisonGraph.h>
 #include <Interpreters/ExpressionActions.h>
 #include <Interpreters/TreeCNFConverter.h>
@@ -17,6 +21,8 @@
 #include <Parsers/ASTExpressionList.h>
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTIdentifier.h>
+#include <Parsers/ASTLiteral.h>
+#include <Parsers/ASTWithAlias.h>
 #include <Parsers/ASTSelectQuery.h>
 #include <Parsers/ASTSelectWithUnionQuery.h>
 #include <Parsers/ASTSubquery.h>
@@ -34,6 +40,9 @@
 #include <Interpreters/DatabaseCatalog.h>
 #include <Storages/StorageProxy.h>
 #include <Storages/StorageSet.h>
+
+#include <algorithm>
+#include <string_view>
 
 namespace DB
 {
@@ -143,6 +152,104 @@ void checkExpressionDoesntContainSubqueries(const ASTPtr & expr, const ContextPt
             "Subqueries and table names are not allowed in CHECK constraints, except a direct subquery or a Set table on the right-hand side of an IN operator. "
             "A bare identifier on the right-hand side of IN is a table name, even if a column with that name exists; "
             "use has(arr, x) to test membership in an array column");
+}
+
+using CheckInputs = VectorWithMemoryTracking<const ColumnWithTypeAndName *>;
+
+/// Only simple, stateless operators whose result does not depend on argument names.
+/// Keep aliases, subcolumns, user-defined functions and sets on the ordinary analysis path.
+bool isIntegerCheckOperator(const ASTFunction & function)
+{
+    static constexpr std::string_view operators[] = {
+        "equals", "notEquals", "less", "greater", "lessOrEquals", "greaterOrEquals", "plus", "minus", "multiply", "modulo"};
+    return function.arguments && function.arguments->children.size() == 2 && !function.parameters
+        && function.getKind() == ASTFunction::Kind::ORDINARY_FUNCTION && !function.isWindowFunction()
+        && function.getNullsAction() == NullsAction::EMPTY && std::ranges::contains(operators, function.name);
+}
+
+/// Replace up to two distinct inputs on a private AST with their types. The operators,
+/// operand order and exact integer literals remain part of the key.
+bool parameterizeIntegerCheck(IAST & node, const Block & columns, CheckInputs & inputs)
+{
+    checkStackSize();
+    const auto * aliased = dynamic_cast<const ASTWithAlias *>(&node);
+    if (!aliased || !aliased->alias.empty() || aliased->parametrised_alias)
+        return false;
+
+    if (auto * id = node.as<ASTIdentifier>())
+    {
+        if (!id->isShort() || id->isParam() || !isValidIdentifier(id->name()))
+            return false;
+
+        /// Each input must correspond to one argument position. A repeated input (`x + x`)
+        /// and two different columns of the same type (`x + y`) have different DAGs.
+        const auto * column = columns.findByName(id->name());
+        if (!column || !isNativeInteger(column->type) || inputs.size() == 2 || std::ranges::contains(inputs, column))
+            return false;
+
+        inputs.push_back(column);
+        id->setShortName(column->type->getName());
+        return true;
+    }
+
+    if (const auto * literal = node.as<ASTLiteral>())
+        return literal->value.getType() == Field::Types::UInt64 && literal->unique_column_name.empty();
+
+    const auto * function = node.as<ASTFunction>();
+    return function && isIntegerCheckOperator(*function)
+        && parameterizeIntegerCheck(*function->arguments->children[0], columns, inputs)
+        && parameterizeIntegerCheck(*function->arguments->children[1], columns, inputs);
+}
+
+String getIntegerCheckKey(const ASTPtr & expr, const Block & columns, CheckInputs & inputs)
+{
+    const auto * function = expr->as<ASTFunction>();
+    if (!function || !isIntegerCheckOperator(*function))
+        return {};
+
+    auto shape = expr->clone();
+    if (!parameterizeIntegerCheck(*shape, columns, inputs) || inputs.empty())
+        return {};
+    return shape->getColumnName();
+}
+
+bool hasSameInputs(const ActionsDAG & dag, const CheckInputs & inputs)
+{
+    return std::ranges::equal(dag.getInputs(), inputs, {}, &ActionsDAG::Node::result_name, &ColumnWithTypeAndName::name);
+}
+
+std::optional<ActionsDAG> bindIntegerCheck(
+    const ActionsDAG & pattern, const CheckInputs & inputs, const Block & columns, const String & result_name)
+{
+    if (pattern.getInputs().size() != inputs.size() || pattern.getOutputs().size() != inputs.size() + 1)
+        return {};
+
+    UnorderedMapWithMemoryTracking<String, ColumnWithTypeAndName> replacements;
+    for (size_t i = 0; i < inputs.size(); ++i)
+    {
+        const auto * source = pattern.getInputs()[i];
+        if (!source->result_type->equals(*inputs[i]->type))
+            return {};
+        replacements.emplace(source->result_name, *inputs[i]);
+    }
+
+    auto bound = ActionsDAG::buildFilterActionsDAG({pattern.getOutputs().front()}, replacements);
+    if (!bound || bound->getOutputs().front()->result_name != result_name)
+        return {};
+
+    /// The filter builder visits children in reverse order. Restore the analyzer's left-to-right
+    /// order, which determines both the diagnostic input list and the temporary column positions.
+    auto dag = ActionsDAG::cloneSubDAG(bound->getOutputs(), /*remove_aliases=*/ false);
+    if (!hasSameInputs(dag, inputs))
+        return {};
+
+    /// Match `analyzeExpressionToActionsDAG` with `add_aliases=false`: the result comes first
+    /// and the original columns follow in header order, even when the expression reads `b > a`.
+    auto & outputs = dag.getOutputs();
+    outputs.insert(outputs.end(), dag.getInputs().begin(), dag.getInputs().end());
+    if (inputs.size() == 2 && columns.getPositionByName(inputs[0]->name) > columns.getPositionByName(inputs[1]->name))
+        std::swap(outputs[1], outputs[2]);
+    return dag;
 }
 
 }
@@ -286,34 +393,65 @@ ConstraintsExpressions ConstraintsDescription::getExpressions(const DB::ContextP
     /// not the path `x.y` of `a`.
     ColumnsDescription columns_description(source_columns_);
 
+    const ExpressionActionsSettings settings(context, CompileExpressions::yes);
+    UnorderedMapWithMemoryTracking<String, std::shared_ptr<const ActionsDAG>> patterns;
     ConstraintsExpressions res;
     res.reserve(constraints.size());
     for (const auto & constraint : constraints)
     {
-        auto * constraint_ptr = constraint->as<ASTConstraintDeclaration>();
-        if (constraint_ptr->type == ASTConstraintDeclaration::Type::CHECK)
-        {
-            ASTPtr expr = constraint_ptr->expr->clone();
-            /// The DDL paths reject such constraints already (see `validateNoSubqueries`); this covers
-            /// metadata that was created before that validation existed.
-            checkExpressionDoesntContainSubqueries(expr, context);
-            /// Do not build `IN (subquery)` sets eagerly here: the constraint actions are
-            /// compiled while the INSERT pipeline is being constructed (in the
-            /// `CheckConstraintsTransform` constructor), before the sample-block handshake.
-            /// Executing the subquery now would emit a stray `Progress` packet to the client.
-            /// `CheckConstraintsTransform::onConsume` builds the sets at the right time via
-            /// `VirtualColumnUtils::buildSetsForDAG`, matching the legacy behavior.
-            auto constraint_dag = analyzeExpressionToActionsDAG(
-                expr, source_columns_, context, /* add_aliases */ false, /* project_result */ true, /* build_subquery_sets */ false);
+        const auto & declaration = constraint->as<const ASTConstraintDeclaration &>();
+        if (declaration.type != ASTConstraintDeclaration::Type::CHECK)
+            continue;
 
-            /// Prepend actions that extract the required subcolumns from their parent columns, so the expression
-            /// can be evaluated on a block that contains only the top-level columns.
-            auto extract_subcolumns_dag = createSubcolumnsExtractionActions(
-                available_columns, constraint_dag.getRequiredColumnsNames(), context, &columns_description);
-            res.push_back(std::make_shared<ExpressionActions>(
-                ActionsDAG::merge(std::move(extract_subcolumns_dag), std::move(constraint_dag)),
-                ExpressionActionsSettings(context, CompileExpressions::yes)));
+        ASTPtr expr = declaration.expr->clone();
+        /// The DDL paths reject such constraints already (see `validateNoSubqueries`); this covers
+        /// metadata that was created before that validation existed.
+        checkExpressionDoesntContainSubqueries(expr, context);
+
+        CheckInputs inputs;
+        String key;
+        if (constraints.size() > 1)
+            key = getIntegerCheckKey(expr, available_columns, inputs);
+        if (!key.empty())
+        {
+            if (auto it = patterns.find(key); it != patterns.end())
+            {
+                if (auto dag = bindIntegerCheck(*it->second, inputs, available_columns, expr->getColumnName()))
+                {
+                    res.push_back(std::make_shared<ExpressionActions>(std::move(*dag), settings));
+                    continue;
+                }
+                key.clear();
+            }
         }
+
+        /// Defer `IN (subquery)` sets until `CheckConstraintsTransform::onConsume`.
+        /// Executing a subquery while building the `INSERT` pipeline could emit a stray
+        /// `Progress` packet before the sample-block handshake.
+        auto constraint_dag = analyzeExpressionToActionsDAG(
+            expr, source_columns_, context, /* add_aliases */ false, /* project_result */ true, /* build_subquery_sets */ false);
+
+        /// Prepend actions that extract the required subcolumns from their parent columns, so the expression
+        /// can be evaluated on a block that contains only the top-level columns.
+        auto extract_subcolumns_dag = createSubcolumnsExtractionActions(
+            available_columns, constraint_dag.getRequiredColumnsNames(), context, &columns_description);
+        std::shared_ptr<const ActionsDAG> uncompiled;
+        auto actions = std::make_shared<ExpressionActions>(
+            ActionsDAG::merge(std::move(extract_subcolumns_dag), std::move(constraint_dag)),
+            settings,
+            /*project_inputs=*/ false,
+            key.empty() ? nullptr : &uncompiled);
+        if (!key.empty())
+        {
+            /// Reuse analysis only within this insert. Each check still gets its own execution
+            /// actions, including JIT compilation and cancellation. `ExpressionActions` saves
+            /// the original DAG only if JIT replaced a node. Otherwise it owns the DAG itself.
+            if (!uncompiled)
+                uncompiled = std::shared_ptr<const ActionsDAG>(actions, &actions->getActionsDAG());
+            if (hasSameInputs(*uncompiled, inputs))
+                patterns.emplace(std::move(key), std::move(uncompiled));
+        }
+        res.push_back(std::move(actions));
     }
     return res;
 }
