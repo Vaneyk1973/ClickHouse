@@ -6,6 +6,7 @@
 #include <mutex>
 #include <optional>
 #include <string_view>
+#include <utility>
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -33,9 +34,7 @@
 #include <IO/PlatformFileIO.h>
 #include <IO/ReadBufferFromFile.h>
 #include <IO/WriteBufferFromFile.h>
-#include <IO/WriteBufferFromStringWithMemoryTracking.h>
 #include <IO/WriteHelpers.h>
-#include <IO/copyData.h>
 #include <IO/preadNoWait.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/ProcessList.h>
@@ -154,17 +153,39 @@ std::optional<UInt128> tryParseDefinitionHash(std::string_view stem)
     throw Exception(ErrorCodes::CORRUPTED_DATA, "Type name {} does not match its metadata file {}", backQuote(stored_name), path.string());
 }
 
+/// Keep geometric growth, but when the next doubling would overshoot the file,
+/// reserve just its size. Never allocate an arbitrary file size up front.
+void reserveLastGrowth(StringWithMemoryTracking & sql, size_t next_size, UInt64 file_size)
+{
+    const size_t capacity = sql.capacity();
+    if (next_size > capacity && file_size >= next_size && file_size - capacity <= capacity)
+        sql.reserve(file_size);
+}
+
 StringWithMemoryTracking readStatement(const fs::path & path)
 {
     ReadBufferFromFile in(path.string());
     StringWithMemoryTracking statement;
-    WriteBufferFromStringWithMemoryTracking out(statement);
-    copyData(in, out);
-    out.finalize();
+    UInt64 size_hint = 0;
+    while (!in.eof())
+    {
+        /// Small definitions need neither a size lookup nor a growing output buffer.
+        if (statement.empty() && in.available() == DBMS_DEFAULT_BUFFER_SIZE)
+        {
+            PlatformFileVersion info;
+            if (platformFileVersionOfDescriptor(in.getFD(), info) == 0 && info.is_regular_file)
+                size_hint = info.size;
+        }
+        reserveLastGrowth(statement, statement.size() + in.available(), size_hint);
+        statement.append(in.position(), in.available());
+        in.position() = in.buffer().end();
+    }
     return statement;
 }
 
-ASTPtr parseDefinition(const fs::path & path, std::string_view statement)
+/// The AST owns its strings. Consume the source here so it does not stay in
+/// the snapshot while we format the definition and build the result columns.
+ASTPtr parseDefinition(const fs::path & path, StringWithMemoryTracking statement)
 {
     ParserCreateTypeQuery parser;
     return parseQuery(parser, statement.data(), statement.data() + statement.size(), "in file " + path.string(), 0, 0, 0);
@@ -347,6 +368,7 @@ StringWithMemoryTracking tryCompleteStatement(int fd, std::string_view prefix, b
     {
         const auto offset = sql.size();
         const auto count = std::min<UInt64>(info.size - offset, DBMS_DEFAULT_BUFFER_SIZE);
+        reserveLastGrowth(sql, offset + count, info.size);
         sql.resize(offset + count);
         const auto bytes = readStatementPart(fd, sql.data() + offset, count, offset, use_nowait);
         if (bytes <= 0)
@@ -716,12 +738,12 @@ void UserDefinedTypeCatalog::forEachDefinition(
     }
 
     visited = 0;
-    for (const auto & file : snapshot)
+    for (auto & file : snapshot)
     {
         if (need_stop())
             return;
         const auto path = directory / hashedDefinitionFileName(file.hash);
-        const auto ast = parseDefinition(path, file.sql);
+        const auto ast = parseDefinition(path, std::move(file.sql));
         const auto & query = ast->as<const ASTCreateTypeQuery &>();
         if (file.requested_name ? query.name != *file.requested_name : file.hash != sipHash128(query.name.data(), query.name.size()))
             throwDefinitionNameMismatch(path, query.name);
