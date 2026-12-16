@@ -1,0 +1,46 @@
+<test>
+    <!-- Compare the cost of preparing repeated integer checks with the cost of writing a part. -->
+    <settings>
+        <max_threads>1</max_threads>
+        <max_insert_threads>1</max_insert_threads>
+    </settings>
+    <create_query><![CDATA[
+        CREATE TABLE checked_row
+        (
+            a Int64, b Int64, c Int64, d Int64,
+            e Int64, f Int64, g Int64, h Int64,
+            i Int64, j Int64, k Int64, l Int64,
+            m Int64, n Int64, o Int64, p Int64,
+            CONSTRAINT a_min CHECK a > 0, CONSTRAINT a_max CHECK a < 1000000,
+            CONSTRAINT b_min CHECK b > 0, CONSTRAINT b_max CHECK b < 1000000,
+            CONSTRAINT c_min CHECK c > 0, CONSTRAINT c_max CHECK c < 1000000,
+            CONSTRAINT d_min CHECK d > 0, CONSTRAINT d_max CHECK d < 1000000,
+            CONSTRAINT e_min CHECK e > 0, CONSTRAINT e_max CHECK e < 1000000,
+            CONSTRAINT f_min CHECK f > 0, CONSTRAINT f_max CHECK f < 1000000,
+            CONSTRAINT g_min CHECK g > 0, CONSTRAINT g_max CHECK g < 1000000,
+            CONSTRAINT h_min CHECK h > 0, CONSTRAINT h_max CHECK h < 1000000,
+            CONSTRAINT i_min CHECK i > 0, CONSTRAINT i_max CHECK i < 1000000,
+            CONSTRAINT j_min CHECK j > 0, CONSTRAINT j_max CHECK j < 1000000,
+            CONSTRAINT k_min CHECK k > 0, CONSTRAINT k_max CHECK k < 1000000,
+            CONSTRAINT l_min CHECK l > 0, CONSTRAINT l_max CHECK l < 1000000,
+            CONSTRAINT m_min CHECK m > 0, CONSTRAINT m_max CHECK m < 1000000,
+            CONSTRAINT n_min CHECK n > 0, CONSTRAINT n_max CHECK n < 1000000,
+            CONSTRAINT o_min CHECK o > 0, CONSTRAINT o_max CHECK o < 1000000,
+            CONSTRAINT p_min CHECK p > 0, CONSTRAINT p_max CHECK p < 1000000,
+            CONSTRAINT ordered_1 CHECK a < b, CONSTRAINT ordered_2 CHECK c < d,
+            CONSTRAINT mod_1 CHECK e % 4 != 2, CONSTRAINT mod_2 CHECK f % 4 != 2
+        ) ENGINE = Null
+    ]]></create_query>
+    <create_query>CREATE TABLE checked_part AS checked_row ENGINE = MergeTree ORDER BY tuple()</create_query>
+    <query>INSERT INTO checked_row VALUES (1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17)</query>
+    <query>
+        INSERT INTO checked_part SELECT
+            number * 4 + 4, number * 4 + 8, number * 4 + 12, number * 4 + 16,
+            number * 4 + 20, number * 4 + 24, number * 4 + 28, number * 4 + 32,
+            number * 4 + 36, number * 4 + 40, number * 4 + 44, number * 4 + 48,
+            number * 4 + 52, number * 4 + 56, number * 4 + 60, number * 4 + 64
+        FROM numbers(65536)
+    </query>
+    <drop_query>DROP TABLE IF EXISTS checked_part</drop_query>
+    <drop_query>DROP TABLE IF EXISTS checked_row</drop_query>
+</test>

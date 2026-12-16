@@ -88,6 +88,7 @@
 #include <unordered_map>
 #include <vector>
 #include <iterator>
+#include <optional>
 
 namespace ProfileEvents
 {
@@ -511,10 +512,8 @@ private:
 };
 
 
-static DB::ConstraintsDescription buildConstraints(StorageMetadataPtr metadata, StoragePtr storage)
+static std::optional<ConstraintsDescription> getConstraintsWithImplicitSign(const StorageMetadataPtr & metadata, const StoragePtr & storage)
 {
-    auto constraints = metadata->getConstraints();
-
     auto storage_merge_tree = castStorage<MergeTreeData>(storage, DeferredTable::Load);
     if (storage_merge_tree
         && (storage_merge_tree->merging_params.mode == MergeTreeData::MergingParams::Collapsing
@@ -533,12 +532,12 @@ static DB::ConstraintsDescription buildConstraints(StorageMetadataPtr metadata, 
         auto sign_column_ast = make_intrusive<ASTIdentifier>(storage_merge_tree->merging_params.sign_column);
         sign_column_check_constraint->set(sign_column_check_constraint->expr, makeASTOperator("in", std::move(sign_column_ast), std::move(valid_values_ast)));
 
-        auto constraints_ast = constraints.getConstraints();
+        auto constraints_ast = metadata->getConstraints().getConstraints();
         constraints_ast.push_back(std::move(sign_column_check_constraint));
-        constraints = ConstraintsDescription(constraints_ast);
+        return std::optional<ConstraintsDescription>(std::in_place, constraints_ast);
     }
 
-    return constraints;
+    return {};
 }
 
 
@@ -2120,7 +2119,10 @@ Chain InsertDependenciesBuilder::createSinkImpl(StorageIDMaybeEmpty view_id) con
     if (!inner_storage->supportsSparseSerialization())
         result.addSink(std::make_shared<RemovingSparseTransform>(header));
 
-    auto constraints = buildConstraints(inner_metadata, inner_storage);
+    /// Copying a `ConstraintsDescription` also rebuilds the optimizer's comparison graph.
+    /// The insert pipeline only needs to read the constraints unless the engine adds one.
+    const auto with_sign = getConstraintsWithImplicitSign(inner_metadata, inner_storage);
+    const auto & constraints = with_sign ? *with_sign : inner_metadata->getConstraints();
     if (!constraints.empty())
         result.addSink(std::make_shared<CheckConstraintsTransform>(inner_table_id, header, constraints, insert_context));
 
