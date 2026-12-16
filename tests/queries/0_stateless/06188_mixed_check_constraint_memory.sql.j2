@@ -1,0 +1,22 @@
+SET async_insert = 0;
+
+DROP TABLE IF EXISTS mixed_check_memory;
+CREATE TABLE mixed_check_memory
+(
+    x Int64,
+    y Int64,
+{% for i in range(128) %}
+    CONSTRAINT odd_{{ i }} CHECK x != {{ 2 * i + 1 }},
+{% endfor %}
+    CONSTRAINT ordered CHECK y > x
+) ENGINE = Memory;
+
+-- Retaining all 128 `UInt8` results for this one block would take 32 MiB.
+INSERT INTO mixed_check_memory
+SELECT toInt64(number * 2), toInt64(number * 2 + 1) FROM numbers(262144)
+SETTINGS max_threads = 1, max_insert_threads = 1, max_block_size = 262144,
+    min_insert_block_size_rows = 0, min_insert_block_size_bytes = 0,
+    compile_expressions = 0, max_untracked_memory = 1, max_memory_usage = '24Mi';
+
+SELECT count(), min(x), max(y) FROM mixed_check_memory;
+DROP TABLE mixed_check_memory;

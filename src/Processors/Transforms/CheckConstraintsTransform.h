@@ -45,6 +45,7 @@ private:
     const ASTs constraints_to_check;
     ContextPtr context;
     const ConstraintsExpressions expressions;
+    const VectorWithMemoryTracking<bool> independent_checks;
     size_t rows_written = 0;
     Chunk cur_chunk;
 };
