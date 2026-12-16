@@ -1,0 +1,37 @@
+<test>
+    <!-- Independent, multi-column, constant and repeated checks in the same INSERT. -->
+    <settings>
+        <max_threads>1</max_threads>
+        <max_insert_threads>1</max_insert_threads>
+        <max_block_size>2048</max_block_size>
+        <min_insert_block_size_rows>0</min_insert_block_size_rows>
+        <min_insert_block_size_bytes>0</min_insert_block_size_bytes>
+    </settings>
+    <create_query><![CDATA[
+        CREATE TABLE mixed_channels
+        (
+            a UInt64, b UInt64, c UInt64, d UInt64,
+            e UInt64, f UInt64, g UInt64, h UInt64,
+            i UInt64, j UInt64, k UInt64, l UInt64,
+            m UInt64, n UInt64, o UInt64, p UInt64,
+            CONSTRAINT a_min CHECK a > 0, CONSTRAINT b_min CHECK b > a,
+            CONSTRAINT c_min CHECK c > 0, CONSTRAINT d_min CHECK d > c,
+            CONSTRAINT e_min CHECK e > 0, CONSTRAINT f_min CHECK f > e,
+            CONSTRAINT g_min CHECK g > 0, CONSTRAINT h_min CHECK h > g,
+            CONSTRAINT always_true CHECK 1, CONSTRAINT repeated CHECK a > 0,
+            CONSTRAINT i_min CHECK i > 0, CONSTRAINT j_min CHECK j > i,
+            CONSTRAINT k_min CHECK k > 0, CONSTRAINT l_min CHECK l > k,
+            CONSTRAINT m_min CHECK m > 0, CONSTRAINT n_min CHECK n > m,
+            CONSTRAINT o_min CHECK o > 0, CONSTRAINT p_min CHECK p > o
+        ) ENGINE = Null
+    ]]></create_query>
+    <query>
+        INSERT INTO mixed_channels SELECT
+            number + 1, number + 2, number + 3, number + 4,
+            number + 5, number + 6, number + 7, number + 8,
+            number + 9, number + 10, number + 11, number + 12,
+            number + 13, number + 14, number + 15, number + 16
+        FROM numbers(1048576)
+    </query>
+    <drop_query>DROP TABLE IF EXISTS mixed_channels</drop_query>
+</test>
