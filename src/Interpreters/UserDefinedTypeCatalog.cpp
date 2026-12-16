@@ -9,6 +9,7 @@
 #include <utility>
 
 #include <fcntl.h>
+#include <lz4.h>
 #include <unistd.h>
 
 #include <base/scope_guard.h>
@@ -31,6 +32,7 @@
 #include <Core/Defines.h>
 #include <DataTypes/DataTypeFactory.h>
 #include <Disks/LocalDirectorySyncGuard.h>
+#include <IO/BufferWithOwnMemory.h>
 #include <IO/PlatformFileIO.h>
 #include <IO/ReadBufferFromFile.h>
 #include <IO/WriteBufferFromFile.h>
@@ -153,40 +155,111 @@ std::optional<UInt128> tryParseDefinitionHash(std::string_view stem)
     throw Exception(ErrorCodes::CORRUPTED_DATA, "Type name {} does not match its metadata file {}", backQuote(stored_name), path.string());
 }
 
-/// Keep geometric growth, but when the next doubling would overshoot the file,
-/// reserve just its size. Never allocate an arbitrary file size up front.
-void reserveLastGrowth(StringWithMemoryTracking & sql, size_t next_size, UInt64 file_size)
+/// Grow the string by one read block at a time. A short read only advances
+/// the cursor, so we never zero the rest of the same block again.
+bool readStatementTail(StringWithMemoryTracking & sql, UInt64 file_size, const auto & read)
 {
-    const size_t capacity = sql.capacity();
-    if (next_size > capacity && file_size >= next_size && file_size - capacity <= capacity)
-        sql.reserve(file_size);
+    size_t offset = sql.size();
+    while (offset < file_size)
+    {
+        const auto end = offset + std::min<UInt64>(file_size - offset, DBMS_DEFAULT_BUFFER_SIZE);
+        /// Cap the final doubling without trusting an arbitrary file size up front.
+        if (end > sql.capacity() && file_size - sql.capacity() <= sql.capacity())
+            sql.reserve(file_size);
+        sql.resize(end);
+        while (offset < end)
+        {
+            const auto bytes = read(sql.data() + offset, end - offset, offset);
+            if (bytes <= 0)
+            {
+                sql.resize(offset);
+                return false;
+            }
+            offset += static_cast<size_t>(bytes);
+        }
+    }
+    return true;
 }
 
 StringWithMemoryTracking readStatement(const fs::path & path)
 {
-    ReadBufferFromFile in(path.string());
+    /// Most definitions fit in one page. Avoid a 1 MiB allocation per file.
+    std::array<char, 4096> buffer;
     StringWithMemoryTracking statement;
-    UInt64 size_hint = 0;
-    while (!in.eof())
+    ReadBufferFromFile in(path.string(), buffer.size(), -1, buffer.data());
+    while (in.next())
     {
-        /// Small definitions need neither a size lookup nor a growing output buffer.
-        if (statement.empty() && in.available() == DBMS_DEFAULT_BUFFER_SIZE)
-        {
-            PlatformFileVersion info;
-            if (platformFileVersionOfDescriptor(in.getFD(), info) == 0 && info.is_regular_file)
-                size_hint = info.size;
-        }
-        reserveLastGrowth(statement, statement.size() + in.available(), size_hint);
+        const auto offset = statement.size();
         statement.append(in.position(), in.available());
         in.position() = in.buffer().end();
+        if (offset >= buffer.size() || statement.size() < buffer.size() || !in.supportsExternalBufferMode())
+            continue;
+
+        PlatformFileVersion info;
+        if (platformFileVersionOfDescriptor(in.getFD(), info) != 0 || !info.is_regular_file || info.size <= statement.size())
+            continue;
+
+        /// Read straight into the string. The size is only a hint. Continue
+        /// reading to EOF even if the file grew.
+        const auto read = [&](char * dest, size_t count, size_t)
+        {
+            in.set(dest, count);
+            if (!in.next())
+                return size_t{0};
+            const size_t bytes = in.available();
+            in.position() = in.buffer().end();
+            return bytes;
+        };
+        if (!readStatementTail(statement, info.size, read))
+            break;
+        in.set(buffer.data(), buffer.size());
     }
     return statement;
+}
+
+struct DefinitionHeader
+{
+    std::string_view name;
+    std::string_view tail;
+};
+
+/// Can also be called on a prefix. It need only contain the name and the separator.
+std::optional<DefinitionHeader> tryReadHeader(std::string_view sql)
+{
+    constexpr std::string_view prefix = "CREATE TYPE ";
+    constexpr std::string_view separator = " AS ";
+    if (!sql.starts_with(prefix))
+        return {};
+    sql.remove_prefix(prefix.size());
+    const auto split = sql.find(' ');
+    if (split == std::string_view::npos || !sql.substr(split).starts_with(separator))
+        return {};
+    return DefinitionHeader{sql.substr(0, split), sql.substr(split + separator.size())};
+}
+
+/// Two bare identifiers and a final newline are the entire plain declaration.
+/// Leave quoting, comments, checks and all other SQL to `ParserCreateTypeQuery`.
+ASTPtr tryParsePlainDefinition(std::string_view sql)
+{
+    const auto header = tryReadHeader(sql);
+    if (!header || !header->tail.ends_with('\n'))
+        return {};
+    const auto base = header->tail.substr(0, header->tail.size() - 1);
+    if (!isValidIdentifier(base) || !isValidIdentifier(header->name))
+        return {};
+
+    auto query = make_intrusive<ASTCreateTypeQuery>();
+    query->name = header->name;
+    query->base_type = base;
+    return query;
 }
 
 /// The AST owns its strings. Consume the source here so it does not stay in
 /// the snapshot while we format the definition and build the result columns.
 ASTPtr parseDefinition(const fs::path & path, StringWithMemoryTracking statement)
 {
+    if (auto plain = tryParsePlainDefinition(statement))
+        return plain;
     ParserCreateTypeQuery parser;
     return parseQuery(parser, statement.data(), statement.data() + statement.size(), "in file " + path.string(), 0, 0, 0);
 }
@@ -299,14 +372,10 @@ bool preferReadingNames(const Set::StringKeyStats & keys, size_t expected_misses
 /// Other spellings and damaged statements require checking the hash against the set.
 std::optional<std::string_view> tryReadStoredName(std::string_view statement, UInt128 hash)
 {
-    constexpr std::string_view prefix = "CREATE TYPE ";
-    if (!statement.starts_with(prefix))
+    const auto header = tryReadHeader(statement);
+    if (!header)
         return {};
-    statement.remove_prefix(prefix.size());
-    const auto end = statement.find(' ');
-    if (end == std::string_view::npos || !statement.substr(end).starts_with(" AS "))
-        return {};
-    auto name = statement.substr(0, end);
+    auto name = header->name;
     if (name.size() >= 2 && name.front() == '`' && name.back() == '`')
         name = name.substr(1, name.size() - 2);
     if (sipHash128(name.data(), name.size()) != hash)
@@ -320,9 +389,58 @@ struct Statement
     /// Empty until we have the full definition for this snapshot.
     StringWithMemoryTracking sql;
     const String * requested_name = nullptr;
+    size_t uncompressed_size = 0;
+
+    StringWithMemoryTracking consume()
+    {
+        if (!uncompressed_size)
+            return std::move(sql);
+        StringWithMemoryTracking result;
+        result.resize_and_overwrite(uncompressed_size, [&](char * dest, size_t size) noexcept
+        {
+            const int bytes = LZ4_decompress_safe(sql.data(), dest, static_cast<int>(sql.size()), static_cast<int>(size));
+            return bytes > 0 ? static_cast<size_t>(bytes) : 0;
+        });
+        if (result.size() != uncompressed_size)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Cannot decompress a type definition in the catalog snapshot");
+        sql = StringWithMemoryTracking{};
+        return result;
+    }
 };
 
-using Snapshot = VectorWithMemoryTracking<Statement>;
+struct Snapshot
+{
+    VectorWithMemoryTracking<Statement> files;
+    size_t sql_bytes = 0;
+
+    void add(UInt128 hash, StringWithMemoryTracking sql, const String * requested_name = nullptr)
+    {
+        auto & file = files.emplace_back(hash);
+        file.requested_name = requested_name;
+        capture(file, std::move(sql));
+    }
+
+    void capture(Statement & file, StringWithMemoryTracking sql)
+    {
+        /// A single large definition is consumed directly. When several must
+        /// coexist, retain a compressed copy only if it saves at least 75%.
+        constexpr size_t min_size_to_compress = 64 << 10;
+        const bool compact = sql_bytes >= DBMS_DEFAULT_BUFFER_SIZE && sql.size() >= min_size_to_compress && sql.size() <= LZ4_MAX_INPUT_SIZE;
+        sql_bytes += sql.size();
+        if (compact)
+        {
+            Memory<> buffer(std::min<size_t>(sql.size() / 4, DBMS_DEFAULT_BUFFER_SIZE));
+            const int size = LZ4_compress_default(sql.data(), buffer.data(), static_cast<int>(sql.size()), static_cast<int>(buffer.size()));
+            if (size > 0)
+            {
+                file.uncompressed_size = sql.size();
+                file.sql.assign(buffer.data(), static_cast<size_t>(size));
+                return;
+            }
+        }
+        file.sql = std::move(sql);
+    }
+};
 
 /// Only the first read is speculative. A successful `preadNoWait` leaves the
 /// descriptor position unchanged, so continue with positional reads in that case.
@@ -362,19 +480,14 @@ StringWithMemoryTracking tryCompleteStatement(int fd, std::string_view prefix, b
 
     StringWithMemoryTracking sql;
     /// Do not allocate an arbitrary file size up front.
-    sql.reserve(std::min<UInt64>(info.size, DBMS_DEFAULT_BUFFER_SIZE));
+    sql.reserve(std::min<UInt64>(info.size, prefix.size() + DBMS_DEFAULT_BUFFER_SIZE));
     sql.assign(prefix);
-    while (sql.size() < info.size)
+    const auto read = [&](char * dest, size_t count, size_t offset)
     {
-        const auto offset = sql.size();
-        const auto count = std::min<UInt64>(info.size - offset, DBMS_DEFAULT_BUFFER_SIZE);
-        reserveLastGrowth(sql, offset + count, info.size);
-        sql.resize(offset + count);
-        const auto bytes = readStatementPart(fd, sql.data() + offset, count, offset, use_nowait);
-        if (bytes <= 0)
-            return {};
-        sql.resize(offset + static_cast<size_t>(bytes));
-    }
+        return readStatementPart(fd, dest, count, offset, use_nowait);
+    };
+    if (!readStatementTail(sql, info.size, read))
+        return {};
     return sql;
 }
 
@@ -409,7 +522,7 @@ bool tryMatchStoredName(const fs::path & path, UInt128 hash, const Set & names, 
     if (!found.has_value())
         return false;
     if (*found)
-        matches.push_back({hash, tryCompleteStatement(fd, prefix, use_nowait)});
+        matches.add(hash, tryCompleteStatement(fd, prefix, use_nowait));
     return true;
 }
 
@@ -433,7 +546,7 @@ bool retainMissingFiles(
             return false;
         const auto hash = sipHash128(key.data(), key.size());
         if (files.hashes.erase(hash))
-            matches.push_back({hash, {}});
+            matches.files.emplace_back(hash);
         return !files.hashes.empty();
     };
 
@@ -454,7 +567,7 @@ bool retainMissingFiles(
             return false;
         if (++probes == sample_size)
         {
-            const auto expected_hits = std::min(file_count, matches.size() * sample_stride);
+            const auto expected_hits = std::min(file_count, matches.files.size() * sample_stride);
             read_names = preferReadingNames(keys, file_count - expected_hits);
         }
         return !read_names;
@@ -465,7 +578,7 @@ bool retainMissingFiles(
     /// The sample only chooses the direction. Only remove verified matches,
     /// and do not erase from the hash table while iterating over it.
     const auto key_scan_ns_per_file = watch.elapsedNanoseconds() * sample_stride / file_count;
-    const size_t known = matches.size();
+    const size_t known = matches.files.size();
     bool use_nowait = preadNoWaitUnavailableReason().empty();
     bool scanned = true;
     size_t files_read = 0;
@@ -484,7 +597,7 @@ bool retainMissingFiles(
         ++files_read;
         if (!use_nowait && (files_read == 1 || files_read % 8 == 0))
         {
-            const size_t misses = files_read - (matches.size() - known);
+            const size_t misses = files_read - (matches.files.size() - known);
             const auto spent_on_misses = watch.elapsedNanoseconds() / files_read * misses;
             if (spent_on_misses > 1'000'000 && spent_on_misses / files_read > 2 * key_scan_ns_per_file)
             {
@@ -493,8 +606,8 @@ bool retainMissingFiles(
             }
         }
     }
-    for (size_t i = known; i < matches.size(); ++i)
-        files.hashes.erase(matches[i].hash);
+    for (size_t i = known; i < matches.files.size(); ++i)
+        files.hashes.erase(matches.files[i].hash);
     return scanned || names.tryForEachStringKey(keys.bytes, match_hash);
 }
 
@@ -609,7 +722,7 @@ ASTPtr UserDefinedTypeCatalog::tryGetDefinition(const String & name) const
 void UserDefinedTypeCatalog::forEachDefinition(
     const NameFilter & filter,
     const ContextPtr & context,
-    const std::function<void(const ASTCreateTypeQuery &)> & visit) const
+    const std::function<void(const ASTCreateTypeQuery &, size_t)> & visit) const
 {
     const auto * names = std::get_if<VectorWithMemoryTracking<String>>(&filter);
     if (names && names->empty())
@@ -617,7 +730,7 @@ void UserDefinedTypeCatalog::forEachDefinition(
     if (names && names->size() == 1)
     {
         if (auto ast = tryGetDefinition(names->front()))
-            visit(ast->as<const ASTCreateTypeQuery &>());
+            visit(ast->as<const ASTCreateTypeQuery &>(), 0);
         return;
     }
 
@@ -650,12 +763,12 @@ void UserDefinedTypeCatalog::forEachDefinition(
                 {
                     if (need_stop())
                         return;
-                    snapshot.push_back({cell.getKey(), {}});
+                    snapshot.files.emplace_back(cell.getKey());
                 }
             }
             excluded.reset();
         }
-        if (listed_version && snapshot.empty())
+        if (listed_version && snapshot.files.empty())
             return; /// The first directory snapshot already proves the intersection empty.
         visited = 0;
     }
@@ -669,12 +782,12 @@ void UserDefinedTypeCatalog::forEachDefinition(
 
         if (listed_version && *listed_version == metadata_version)
         {
-            for (auto & file : snapshot)
+            for (auto & file : snapshot.files)
             {
                 if (need_stop())
                     return;
                 if (file.sql.empty())
-                    file.sql = readStatement(directory / hashedDefinitionFileName(file.hash));
+                    snapshot.capture(file, readStatement(directory / hashedDefinitionFileName(file.hash)));
             }
         }
         else if (names)
@@ -691,18 +804,18 @@ void UserDefinedTypeCatalog::forEachDefinition(
                     continue;
                 const auto path = directory / hashedDefinitionFileName(hash);
                 if (fs::exists(path))
-                    snapshot.push_back({hash, readStatement(path), &name});
+                    snapshot.add(hash, readStatement(path), &name);
                 else if (auto file = findLegacyDefinition(directory, name, path); file.query)
                 {
                     const auto & query = file.query->as<const ASTCreateTypeQuery &>();
                     validateBaseType(query);
-                    visit(query);
+                    visit(query, 0);
                 }
             }
         }
         else
         {
-            snapshot.clear();
+            snapshot = {};
             UnorderedSetWithMemoryTracking<String> listed_legacy_names;
             for (const auto & entry : fs::directory_iterator(directory))
             {
@@ -717,7 +830,7 @@ void UserDefinedTypeCatalog::forEachDefinition(
                 {
                     if (excluded && excluded->hashes.has(*hash))
                         continue;
-                    snapshot.push_back({*hash, readStatement(path)});
+                    snapshot.add(*hash, readStatement(path));
                     continue;
                 }
 
@@ -732,23 +845,23 @@ void UserDefinedTypeCatalog::forEachDefinition(
                 if (fs::exists(directory / hashedDefinitionFileName(query.name)) || !listed_legacy_names.insert(query.name).second)
                     continue;
                 validateBaseType(query);
-                visit(query);
+                visit(query, 0);
             }
         }
     }
 
     visited = 0;
-    for (auto & file : snapshot)
+    for (auto & file : snapshot.files)
     {
         if (need_stop())
             return;
         const auto path = directory / hashedDefinitionFileName(file.hash);
-        const auto ast = parseDefinition(path, std::move(file.sql));
+        const auto ast = parseDefinition(path, file.consume());
         const auto & query = ast->as<const ASTCreateTypeQuery &>();
         if (file.requested_name ? query.name != *file.requested_name : file.hash != sipHash128(query.name.data(), query.name.size()))
             throwDefinitionNameMismatch(path, query.name);
         validateBaseType(query);
-        visit(query);
+        visit(query, snapshot.sql_bytes);
     }
 }
 
